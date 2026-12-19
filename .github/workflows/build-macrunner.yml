@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: xcode-27
@@ -55,3 +58,14 @@ jobs:
           name: MacRunner-ipa-${{ github.sha }}
           path: MacRunner.ipa
           if-no-files-found: error
+
+      - name: Publish direct IPA to latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest -R "${{ github.repository }}" -y --cleanup-tag || true
+          gh release create latest "${{ github.workspace }}/MacRunner.ipa" \
+            -R "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "MacRunner (Latest)" \
+            --notes "Direct MacRunner.ipa download from commit \`${{ github.sha }}\`."
