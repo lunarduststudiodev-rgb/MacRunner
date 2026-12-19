@@ -146,36 +146,33 @@ struct DeskBar: View {
     }
 }
 
-/// The picture of a Mac as it was last seen, kept beside its disk.
-enum MacPreview {
-    static func file(for mac: VirtualMac) -> URL { mac.directory.appendingPathComponent("preview.jpg") }
+/// Compact status/warning row used by MacAppsView.
+struct NoticeRow: View {
+    @Environment(\.locale) private var interfaceLocale
+    let symbol: String
+    let text: String
+    var trailing: String?
+    var tint: Color = Desk.accentLight
 
-    static func capture(width: Int, height: Int) -> CGImage? {
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        guard henge_vm_snapshot(&pixels, Int32(width), Int32(height)) == 0 else { return nil }
-        guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
-        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-                       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info, provider: provider, decode: nil,
-                       shouldInterpolate: true, intent: .defaultIntent)
+    var body: some View {
+        let _ = interfaceLocale
+        HStack(spacing: 11) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            Text(L10n.text(text)).font(.system(size: 15)).foregroundStyle(Desk.text).multilineTextAlignment(.leading)
+            Spacer(minLength: 4)
+            if let trailing {
+                Text(L10n.text(trailing)).font(.system(size: 14, weight: .semibold)).foregroundStyle(tint)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Desk.card, in: RoundedRectangle(cornerRadius: Desk.radius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Desk.radius, style: .continuous).stroke(Desk.hairline, lineWidth: 1))
     }
+}
 
-    /// Off the main thread.
-    static func save(for mac: VirtualMac) {
-        guard mac.isAvailable else { return }
-        let url = file(for: mac), height = Int(640 / mac.aspect)
-        Task.detached(priority: .utility) { write(to: url, height: height) }
-    }
-
-    /// Before the machine stops, while there is still a screen to read.
-    static func saveNow(for mac: VirtualMac) {
-        guard mac.isAvailable else { return }
-        write(to: file(for: mac), height: Int(640 / mac.aspect))
-    }
-
-    private static func write(to url: URL, height: Int) {
-        guard let image = capture(width: 640, height: height), let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.8) else { return }
-        try? data.write(to: url, options: .atomic)
+extension View {
+    func hengeDestination<D: Hashable, C: View>(for data: D.Type, @ViewBuilder destination: @escaping (D) -> C) -> some View {
+        navigationDestination(for: data, destination: destination)
     }
 }
 
