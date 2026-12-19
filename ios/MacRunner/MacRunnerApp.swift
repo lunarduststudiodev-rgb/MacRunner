@@ -78,7 +78,8 @@ private struct MacRunnerSettingsView: View {
     @AppStorage(JITCoordinator.autoEnableKey) private var jitAtLaunch = false
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var moreRam = MoreRamCoordinator.shared
-    @State private var shareAnchorView: UIView?
+    @State private var shareItem: ShareLogItem?
+    @State private var copiedLog = false
     @State private var shareErrorMessage: String?
 
     var body: some View {
@@ -133,21 +134,21 @@ private struct MacRunnerSettingsView: View {
                 Button {
                     shareLog()
                 } label: {
-                    HStack {
-                        Label(L10n.text("Share diagnostic log"), systemImage: "square.and.arrow.up")
-                        Spacer()
-                    }
-                    .contentShape(Rectangle())
+                    Label(L10n.text("Share diagnostic log"), systemImage: "square.and.arrow.up")
                 }
-                .background(
-                    MacRunnerShareAnchorView { view in
-                        shareAnchorView = view
-                    }
-                )
+
+                Button {
+                    copyLog()
+                } label: {
+                    Label(
+                        copiedLog ? L10n.text("Copied log to clipboard") : L10n.text("Copy diagnostic log"),
+                        systemImage: copiedLog ? "checkmark" : "doc.on.doc"
+                    )
+                }
             } header: {
                 Text(L10n.text("Diagnostics"))
             } footer: {
-                Text(L10n.text("Exports a snapshot of the runtime log for debugging app compatibility."))
+                Text(L10n.text("Exports or copies a snapshot of the runtime log for debugging app compatibility."))
             }
 
             Section {
@@ -166,6 +167,10 @@ private struct MacRunnerSettingsView: View {
             }
         }
         .navigationTitle(L10n.text("Settings"))
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(items: [item.url])
+                .ignoresSafeArea()
+        }
         .alert(L10n.text("Unable to Share Log"), isPresented: Binding(
             get: { shareErrorMessage != nil },
             set: { if !$0 { shareErrorMessage = nil } }
@@ -185,54 +190,38 @@ private struct MacRunnerSettingsView: View {
     private func shareLog() {
         do {
             let snapshotURL = try HengeLog.prepareShareSnapshot()
-            MacRunnerLogSharePresenter.present(fileURL: snapshotURL, sourceView: shareAnchorView)
+            shareItem = ShareLogItem(url: snapshotURL)
+        } catch {
+            shareErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func copyLog() {
+        do {
+            let snapshotURL = try HengeLog.prepareShareSnapshot()
+            let text = try String(contentsOf: snapshotURL, encoding: .utf8)
+            UIPasteboard.general.string = text
+            copiedLog = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                copiedLog = false
+            }
         } catch {
             shareErrorMessage = error.localizedDescription
         }
     }
 }
 
-private struct MacRunnerShareAnchorView: UIViewRepresentable {
-    let onResolve: (UIView) -> Void
-
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: .zero)
-        view.isUserInteractionEnabled = false
-        DispatchQueue.main.async { onResolve(view) }
-        return view
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {
-        DispatchQueue.main.async { onResolve(uiView) }
-    }
+private struct ShareLogItem: Identifiable {
+    let id = UUID()
+    let url: URL
 }
 
-private enum MacRunnerLogSharePresenter {
-    static func present(fileURL: URL, sourceView: UIView?) {
-        guard let presenter = topViewController() else { return }
-        let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-        if let popover = activity.popoverPresentationController {
-            if let sourceView, sourceView.window != nil {
-                popover.sourceView = presenter.view
-                popover.sourceRect = sourceView.convert(sourceView.bounds, to: presenter.view)
-            } else {
-                popover.sourceView = presenter.view
-                popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
-                popover.permittedArrowDirections = []
-            }
-        }
-        presenter.present(activity, animated: true)
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
     }
 
-    private static func topViewController() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let window = scenes.first(where: { $0.activationState == .foregroundActive })?.windows.first(where: \.isKeyWindow)
-            ?? scenes.flatMap(\.windows).first(where: \.isKeyWindow)
-            ?? scenes.flatMap(\.windows).first
-        var top = window?.rootViewController
-        while let presented = top?.presentedViewController {
-            top = presented
-        }
-        return top
-    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
