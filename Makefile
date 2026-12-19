@@ -20,7 +20,7 @@ $(IB)/tl/%.o: tl/% tl/loader/*.h tl/dmg/*.h tl/shim/appkit/*.h
 
 $(IB)/tl/shim/hk_symbols.c: $(TL_SHIM_IOS_OBJ) tl/shim/tools/hk_symbols.sh
 	@mkdir -p $(dir $@)
-	tl/shim/tools/hk_symbols.sh $@ $(TL_SHIM_IOS_OBJ)
+	sh tl/shim/tools/hk_symbols.sh $@ $(TL_SHIM_IOS_OBJ)
 
 $(IB)/tl/shim/hk_symbols.o: $(IB)/tl/shim/hk_symbols.c
 	$(IOS_CC) -c $< -o $@
