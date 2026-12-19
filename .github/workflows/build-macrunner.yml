@@ -1,0 +1,55 @@
+name: Build MacRunner IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - name: Checkout MacRunner
+        uses: actions/checkout@v4
+        with:
+          path: MacRunner
+
+      - name: Checkout Husk (StikJIT + rppairing)
+        uses: actions/checkout@v4
+        with:
+          repository: Leviidev/Husk
+          path: Husk
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Cache Husk rppairing
+        id: cache-rppairing
+        uses: actions/cache@v4
+        with:
+          path: Husk/build/ios-arm64/sysroot/lib/libhusk_rppairing.a
+          key: husk-rppairing-${{ hashFiles('Husk/src/rppairing-ios/**') }}
+
+      - name: Build Husk rppairing
+        if: steps.cache-rppairing.outputs.cache-hit != 'true'
+        working-directory: Husk
+        run: ./scripts/build_rppairing_ios.sh
+
+      - name: Stage dependencies
+        working-directory: MacRunner
+        env:
+          HUSK: ${{ github.workspace }}/Husk
+        run: ./ios/scripts/fetch_deps.sh
+
+      - name: Build MacRunner IPA
+        working-directory: MacRunner
+        env:
+          MACRUNNER_IPA_OUT: ${{ github.workspace }}/MacRunner.ipa
+        run: ./ios/scripts/package_ipa.sh
+
+      - name: Upload MacRunner IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacRunner-ipa-${{ github.sha }}
+          path: MacRunner.ipa
+          if-no-files-found: error

@@ -1,0 +1,41 @@
+{
+  "groups": [
+    {
+      "layers": [
+        {
+          "name": "l0",
+          "glass": true,
+          "image-name": "l0.png"
+        }
+      ],
+      "translucency": {
+        "value": 0.5,
+        "enabled": false
+      },
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.55
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  },
+  "fill": {
+    "orientation": {
+      "start": {
+        "x": 0.15,
+        "y": 0
+      },
+      "stop": {
+        "x": 0.85,
+        "y": 1
+      }
+    },
+    "linear-gradient": [
+      "display-p3:0.51000,0.83000,0.98000,1.00000",
+      "display-p3:0.16000,0.38000,0.72000,1.00000"
+    ]
+  }
+}

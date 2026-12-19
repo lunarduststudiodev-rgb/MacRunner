@@ -1,0 +1,7 @@
+build/
+ios/build/
+ios/deps/
+ios/MacRunner.xcodeproj/
+*.ipa
+*.xcarchive
+.DS_Store
