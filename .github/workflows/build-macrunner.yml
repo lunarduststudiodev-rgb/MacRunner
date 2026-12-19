@@ -33,7 +33,9 @@ jobs:
       - name: Build Husk rppairing
         if: steps.cache-rppairing.outputs.cache-hit != 'true'
         working-directory: Husk
-        run: ./scripts/build_rppairing_ios.sh
+        run: |
+          rustup target add aarch64-apple-ios
+          ./scripts/build_rppairing_ios.sh
 
       - name: Stage dependencies
         working-directory: MacRunner
