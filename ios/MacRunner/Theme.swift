@@ -165,8 +165,8 @@ struct NoticeRow: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
-        .background(Desk.card, in: RoundedRectangle(cornerRadius: Desk.radius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: Desk.radius, style: .continuous).stroke(Desk.hairline, lineWidth: 1))
+        .background(Desk.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Desk.hairline, lineWidth: 1))
     }
 }
 
