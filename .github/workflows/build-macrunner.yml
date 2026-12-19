@@ -27,7 +27,7 @@ jobs:
         id: cache-rppairing
         uses: actions/cache@v4
         with:
-          path: Husk/build/ios-arm64/sysroot/lib/libhusk_rppairing.a
+          path: Husk/build/ios-arm64/lib/libhusk_rppairing.a
           key: husk-rppairing-${{ hashFiles('Husk/src/rppairing-ios/**') }}
 
       - name: Build Husk rppairing
