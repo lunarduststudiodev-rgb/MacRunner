@@ -26,6 +26,9 @@ struct MacRunnerApp: App {
 }
 
 private struct MacRunnerRootView: View {
+    @ObservedObject private var jit = JITCoordinator.shared
+    @ObservedObject private var moreRam = MoreRamCoordinator.shared
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
 
     var body: some View {
@@ -43,32 +46,77 @@ private struct MacRunnerRootView: View {
             }
         }
         .background(WindowStyle(style: appearance.style))
+        .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
+        .sheet(isPresented: $moreRam.showSheet) { MoreRamView() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            Task { await moreRam.autoUnlockOnLaunchIfNeeded() }
+            jit.enableAtLaunchIfAsked()
+            for _ in 0..<100 {
+                guard !Task.isCancelled else { return }
+                if JITBootstrap.prewarmed || JITBootstrap.isLive {
+                    jit.objectWillChange.send()
+                    return
+                }
+                if JITBootstrap.debuggedFlag || JITBootstrap.canGrantOwnJIT {
+                    JITBootstrap.prewarm()
+                    jit.objectWillChange.send()
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 100_000_000) }
+                catch { return }
+            }
+        }
+        .onChange(of: jit.attachGeneration) { _ in
+            JITBootstrap.prewarm()
+        }
     }
 }
 
 private struct MacRunnerSettingsView: View {
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
+    @AppStorage(JITCoordinator.autoEnableKey) private var jitAtLaunch = false
+    @ObservedObject private var jit = JITCoordinator.shared
+    @ObservedObject private var moreRam = MoreRamCoordinator.shared
     @State private var shareAnchorView: UIView?
     @State private var shareErrorMessage: String?
 
     var body: some View {
         Form {
             Section {
-                HStack {
-                    Text(L10n.text("JIT Status"))
-                    Spacer()
-                    let jitOn = henge_ios_jit_is_available()
-                    Text(jitOn ? L10n.text("Enabled") : L10n.text("Not Enabled"))
-                        .foregroundStyle(jitOn ? .green : .secondary)
+                LabeledContent(L10n.text("Status"), value: JITBootstrap.ready ? L10n.text("Enabled") : L10n.text("Disabled"))
+                Button {
+                    jit.showSetup = true
+                } label: {
+                    Label(JITBootstrap.ready ? L10n.text("JIT Setup & Pairing…") : L10n.text("Enable JIT…"), systemImage: "bolt.fill")
                 }
-                NavigationLink(L10n.text("JIT Setup & Pairing")) {
-                    JITSetupFlow()
-                }
-                NavigationLink(L10n.text("More RAM (Memory Quota)")) {
-                    MoreRamView()
+                Toggle(L10n.text("Enable JIT at Launch"), isOn: $jitAtLaunch)
+                Picker(L10n.text("JIT Method"), selection: $jit.method) {
+                    ForEach(JITMethod.allCases) { method in
+                        Text(method.title).tag(method)
+                    }
                 }
             } header: {
-                Text(L10n.text("Runtime"))
+                Text(L10n.text("JIT Acceleration"))
+            }
+
+            Section {
+                LabeledContent(
+                    L10n.text("Memory Limit"),
+                    value: "\(Entitlements.memoryLimitAtLaunch >> 20) MB (\(Entitlements.increasedMemory ? "Unlocked" : "Standard"))"
+                )
+                Button {
+                    moreRam.showSheet = true
+                } label: {
+                    Label(
+                        Entitlements.increasedMemory
+                            ? L10n.text("Manage Memory Entitlement & GetMoreRam…")
+                            : L10n.text("Unlock Max Memory (More RAM)…"),
+                        systemImage: "memorychip"
+                    )
+                }
+            } header: {
+                Text(L10n.text("Memory"))
             }
 
             Section {

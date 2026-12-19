@@ -37,6 +37,7 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>macrunner</string>
+				<string>henge</string>
 			</array>
 		</dict>
 	</array>
