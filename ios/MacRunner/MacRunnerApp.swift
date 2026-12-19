@@ -57,7 +57,7 @@ private struct MacRunnerSettingsView: View {
                 HStack {
                     Text(L10n.text("JIT Status"))
                     Spacer()
-                    let jitOn = henge_ios_jit_enabled() != 0
+                    let jitOn = henge_ios_jit_is_available()
                     Text(jitOn ? L10n.text("Enabled") : L10n.text("Not Enabled"))
                         .foregroundStyle(jitOn ? .green : .secondary)
                 }
