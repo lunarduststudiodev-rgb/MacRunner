@@ -252,6 +252,7 @@ final class MacAppsStore: ObservableObject {
 
 /// The list: what was brought in, and a way to bring in more.
 struct MacAppsView: View {
+    var onOpenSettings: (() -> Void)? = nil
     @ObservedObject private var store = MacAppsStore.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @Environment(\.locale) private var interfaceLocale
@@ -280,6 +281,18 @@ struct MacAppsView: View {
                         .buttonStyle(.plain)
 
                         Spacer()
+
+                        if let onOpenSettings {
+                            Button(action: onOpenSettings) {
+                                Label(L10n.text("Settings"), systemImage: "gearshape")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(Desk.text)
+                                    .padding(.horizontal, 12).padding(.vertical, 8)
+                                    .background(Desk.card, in: Capsule())
+                                    .overlay(Capsule().stroke(Desk.hairline, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
 
                         Button { picking = true } label: {
                             Label(L10n.text("Import"), systemImage: "plus")

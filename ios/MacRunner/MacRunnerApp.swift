@@ -26,32 +26,27 @@ struct MacRunnerApp: App {
 }
 
 private struct MacRunnerRootView: View {
-    enum Tab: Hashable { case apps, settings }
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var moreRam = MoreRamCoordinator.shared
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
-    @State private var tab = Tab.apps
+    @State private var showSettings = false
 
     var body: some View {
-        TabView(selection: $tab) {
-            MacAppsView()
-                .tabItem {
-                    Label(L10n.text("Mac Apps"), systemImage: "macwindow")
+        MacAppsView(onOpenSettings: { showSettings = true })
+            .background(WindowStyle(style: appearance.style))
+            .sheet(isPresented: $showSettings) {
+                NavigationStack {
+                    MacRunnerSettingsView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button(L10n.text("Done")) { showSettings = false }
+                            }
+                        }
                 }
-                .tag(Tab.apps)
-
-            NavigationStack {
-                MacRunnerSettingsView()
             }
-            .tabItem {
-                Label(L10n.text("Settings"), systemImage: "gearshape")
-            }
-            .tag(Tab.settings)
-        }
-        .background(WindowStyle(style: appearance.style))
-        .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
-        .sheet(isPresented: $moreRam.showSheet) { MoreRamView() }
+            .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
+            .sheet(isPresented: $moreRam.showSheet) { MoreRamView() }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             Task { await moreRam.autoUnlockOnLaunchIfNeeded() }
