@@ -2480,25 +2480,63 @@ static BOOL g_customize_touch_bar_item;
 @interface UIView (HKAppKitCompat)
 - (BOOL)wantsLayer;
 - (void)setWantsLayer:(BOOL)flag;
+- (BOOL)isFlipped;
 - (void)registerForDraggedTypes:(NSArray *)types;
 - (void)setNeedsDisplay:(BOOL)flag;
+- (void)setNeedsLayout:(BOOL)flag;
 - (void)setPostsFrameChangedNotifications:(BOOL)flag;
 - (void)setPostsBoundsChangedNotifications:(BOOL)flag;
 - (void)setLayerContentsRedrawPolicy:(NSInteger)policy;
 - (void)setAcceptsTouchEvents:(BOOL)flag;
 - (void)setWantsBestResolutionOpenGLSurface:(BOOL)flag;
+- (void)resizeWithOldSuperviewSize:(NSSize)oldSize;
+- (void)viewWillMoveToWindow:(id)window;
+- (void)viewDidMoveToWindow;
+- (void)viewWillMoveToSuperview:(id)superview;
+- (void)viewDidMoveToSuperview;
+- (void)updateTrackingAreas;
+- (void)hk_syncLayerFlip;
+- (void)hk_setWindow:(id)window;
+- (void)hk_layerFrame;
+- (void)hk_adoptLayer:(CALayer *)layer;
+- (BOOL)hk_draws;
+- (BOOL)hk_fillsLayer;
+- (CGFloat)hk_scale;
+- (NSPoint)hk_toSuper:(NSPoint)p;
+- (NSPoint)hk_fromSuper:(NSPoint)p;
+- (NSPoint)hk_toWindow:(NSPoint)p;
+- (NSPoint)hk_fromWindow:(NSPoint)p;
 @end
 
 @implementation UIView (HKAppKitCompat)
 - (BOOL)wantsLayer { return YES; }
 - (void)setWantsLayer:(BOOL)flag { (void)flag; }
+- (BOOL)isFlipped { return YES; }
 - (void)registerForDraggedTypes:(NSArray *)types { (void)types; }
 - (void)setNeedsDisplay:(BOOL)flag { if (flag) [self setNeedsDisplay]; }
+- (void)setNeedsLayout:(BOOL)flag { if (flag) [self setNeedsLayout]; }
 - (void)setPostsFrameChangedNotifications:(BOOL)flag { (void)flag; }
 - (void)setPostsBoundsChangedNotifications:(BOOL)flag { (void)flag; }
 - (void)setLayerContentsRedrawPolicy:(NSInteger)policy { (void)policy; }
 - (void)setAcceptsTouchEvents:(BOOL)flag { (void)flag; }
 - (void)setWantsBestResolutionOpenGLSurface:(BOOL)flag { (void)flag; }
+- (void)resizeWithOldSuperviewSize:(NSSize)oldSize { (void)oldSize; }
+- (void)viewWillMoveToWindow:(id)window { (void)window; }
+- (void)viewDidMoveToWindow {}
+- (void)viewWillMoveToSuperview:(id)superview { (void)superview; }
+- (void)viewDidMoveToSuperview {}
+- (void)updateTrackingAreas {}
+- (void)hk_syncLayerFlip {}
+- (void)hk_setWindow:(id)window { (void)window; }
+- (void)hk_layerFrame {}
+- (void)hk_adoptLayer:(CALayer *)layer { (void)layer; }
+- (BOOL)hk_draws { return NO; }
+- (BOOL)hk_fillsLayer { return NO; }
+- (CGFloat)hk_scale { return self.contentScaleFactor > 0 ? self.contentScaleFactor : 1.0; }
+- (NSPoint)hk_toSuper:(NSPoint)p { return NSMakePoint(p.x + self.frame.origin.x, p.y + self.frame.origin.y); }
+- (NSPoint)hk_fromSuper:(NSPoint)p { return NSMakePoint(p.x - self.frame.origin.x, p.y - self.frame.origin.y); }
+- (NSPoint)hk_toWindow:(NSPoint)p { return p; }
+- (NSPoint)hk_fromWindow:(NSPoint)p { return p; }
 @end
 #endif
 
