@@ -26,17 +26,20 @@ struct MacRunnerApp: App {
 }
 
 private struct MacRunnerRootView: View {
+    enum Tab: Hashable { case apps, settings }
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var moreRam = MoreRamCoordinator.shared
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
+    @State private var tab = Tab.apps
 
     var body: some View {
-        TabView {
+        TabView(selection: $tab) {
             MacAppsView()
                 .tabItem {
                     Label(L10n.text("Mac Apps"), systemImage: "macwindow")
                 }
+                .tag(Tab.apps)
 
             NavigationStack {
                 MacRunnerSettingsView()
@@ -44,6 +47,7 @@ private struct MacRunnerRootView: View {
             .tabItem {
                 Label(L10n.text("Settings"), systemImage: "gearshape")
             }
+            .tag(Tab.settings)
         }
         .background(WindowStyle(style: appearance.style))
         .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
