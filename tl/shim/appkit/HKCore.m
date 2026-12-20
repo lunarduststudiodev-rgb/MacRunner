@@ -1332,12 +1332,42 @@ static NSArray<NSString *> *app_notifications(void) {
 
 static void wake_perform(void *info) {}
 
+@interface NSDockTile : HKShimObject
+@property(nonatomic, assign) NSSize size;
+@property(nonatomic, strong) NSView *contentView;
+@property(nonatomic, assign) BOOL showsApplicationBadge;
+@property(nonatomic, copy) NSString *badgeLabel;
+@property(nonatomic, weak) id owner;
+- (void)display;
+@end
+
+@implementation NSDockTile
+- (instancetype)init {
+    if ((self = [super init])) {
+        _size = NSMakeSize(128, 128);
+        _showsApplicationBadge = YES;
+    }
+    return self;
+}
+- (void)display {}
+@end
+
 @implementation NSApplication
 @synthesize delegate = _delegate, mainMenu = _mainMenu, windowsMenu = _windowsMenu, servicesMenu = _servicesMenu,
             helpMenu = _helpMenu, appearance = _appearance, presentationOptions = _presentationOptions,
             applicationIconImage = _applicationIconImage;
 
 + (void)load { hk_add_fallback(self); }
+
+- (NSDockTile *)dockTile {
+    NSDockTile *tile = objc_getAssociatedObject(self, @selector(dockTile));
+    if (!tile) {
+        tile = [NSDockTile new];
+        tile.owner = self;
+        objc_setAssociatedObject(self, @selector(dockTile), tile, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return tile;
+}
 
 + (instancetype)sharedApplication {
     @synchronized([NSApplication class]) {
