@@ -2,8 +2,52 @@ import SwiftUI
 import UIKit
 import AVFAudio
 
+final class MacRunnerSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        if let item = connectionOptions.shortcutItem {
+            handleShortcutItem(item)
+        }
+    }
+
+    func windowScene(_ windowScene: UIWindowScene, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
+        handleShortcutItem(shortcutItem)
+        completionHandler(true)
+    }
+
+    private func handleShortcutItem(_ item: UIApplicationShortcutItem) {
+        guard item.type == "com.lunardust.macrunner.launch",
+              let appQuery = item.userInfo?["app"] as? String,
+              !appQuery.isEmpty else { return }
+        Task { @MainActor in
+            MacRunnerLaunchRouter.shared.requestLaunch(query: appQuery)
+        }
+    }
+}
+
+final class MacRunnerAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        if let item = options.shortcutItem,
+           item.type == "com.lunardust.macrunner.launch",
+           let appQuery = item.userInfo?["app"] as? String,
+           !appQuery.isEmpty {
+            Task { @MainActor in
+                MacRunnerLaunchRouter.shared.requestLaunch(query: appQuery)
+            }
+        }
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = MacRunnerSceneDelegate.self
+        return config
+    }
+}
+
 @main
 struct MacRunnerApp: App {
+    @UIApplicationDelegateAdaptor(MacRunnerAppDelegate.self) private var appDelegate
+
     init() {
         HengeLog.start()
         HengeLog.logFootprint("app-launch")
@@ -20,6 +64,7 @@ struct MacRunnerApp: App {
             }
             .onOpenURL { url in
                 HengeLog.log("app", "opened with \(url.absoluteString)")
+                MacRunnerLaunchRouter.shared.handleURL(url)
             }
         }
     }

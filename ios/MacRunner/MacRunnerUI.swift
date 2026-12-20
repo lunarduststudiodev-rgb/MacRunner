@@ -98,6 +98,7 @@ struct MacRunnerShellView: View {
     @ObservedObject private var store = MacAppsStore.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var moreRam = MoreRamCoordinator.shared
+    @ObservedObject private var router = MacRunnerLaunchRouter.shared
 
     @State private var section: MacRunnerSection = .apps
     @State private var selectedAppID: String?
@@ -105,6 +106,9 @@ struct MacRunnerShellView: View {
     @State private var filterKind: AppFilterKind = .all
     @State private var picking = false
     @State private var pendingTar: MacTarArchive?
+    @State private var activeGUIApp: MacApp?
+    @State private var isGUIMinimized = false
+    @State private var autoLaunchBanner: String?
 
     private var p: M3Palette { M3Palette(scheme: colorScheme) }
     private var isRegular: Bool { sizeClass == .regular }
@@ -133,24 +137,50 @@ struct MacRunnerShellView: View {
     }
 
     var body: some View {
-        Group {
-            if isRegular {
-                HStack(spacing: 0) {
-                    navigationRail
-                    Rectangle().fill(p.outline).frame(width: 1)
-                    mainContent
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            } else {
-                VStack(spacing: 0) {
-                    mainContent
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Rectangle().fill(p.outline).frame(height: 1)
-                    compactBottomBar
+        ZStack {
+            Group {
+                if isRegular {
+                    HStack(spacing: 0) {
+                        navigationRail
+                        Rectangle().fill(p.outline).frame(width: 1)
+                        VStack(spacing: 0) {
+                            activeSessionBanner
+                            mainContent
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        activeSessionBanner
+                        mainContent
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Rectangle().fill(p.outline).frame(height: 1)
+                        compactBottomBar
+                    }
                 }
             }
+            .background(p.canvas.ignoresSafeArea())
+
+            if let active = activeGUIApp {
+                MacAppScreen(
+                    app: active,
+                    isMinimized: isGUIMinimized,
+                    onMinimize: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isGUIMinimized = true
+                        }
+                    },
+                    onClose: {
+                        activeGUIApp = nil
+                        isGUIMinimized = false
+                    }
+                )
+                .id(active.id)
+                .opacity(isGUIMinimized ? 0 : 1)
+                .allowsHitTesting(!isGUIMinimized)
+                .accessibilityHidden(isGUIMinimized)
+            }
         }
-        .background(p.canvas.ignoresSafeArea())
         .fileImporter(
             isPresented: $picking,
             allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .gzip, .bz2, .data]
@@ -178,10 +208,109 @@ struct MacRunnerShellView: View {
         }
         .onAppear {
             store.reload()
+            if !store.apps.isEmpty {
+                router.updateHomeScreenQuickActions(apps: store.apps)
+            }
         }
         .onChange(of: store.apps) { apps in
             if selectedAppID == nil || !apps.contains(where: { $0.id == selectedAppID }) {
                 selectedAppID = apps.first?.id
+            }
+            router.updateHomeScreenQuickActions(apps: apps)
+        }
+        .task(id: router.pendingLaunchQuery) {
+            guard let query = router.pendingLaunchQuery, !query.isEmpty else { return }
+            router.pendingLaunchQuery = nil
+            await handleShortcutLaunch(query: query)
+        }
+    }
+
+    @ViewBuilder
+    private var activeSessionBanner: some View {
+        if let active = activeGUIApp, isGUIMinimized {
+            HStack(spacing: 12) {
+                MacAppIconView(
+                    app: active,
+                    size: 28,
+                    cornerRadius: 7,
+                    fallbackBg: p.primary.opacity(0.2),
+                    fallbackFg: p.onPrimaryContainer
+                )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Running in background: \(active.name)")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(p.onPrimaryContainer)
+                        .lineLimit(1)
+                    Text("CLI tools can run concurrently while minimized")
+                        .font(.system(size: 11))
+                        .foregroundStyle(p.onPrimaryContainer.opacity(0.8))
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isGUIMinimized = false
+                    }
+                } label: {
+                    Label("Resume", systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(p.onPrimary)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(p.primary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(p.primaryContainer)
+            Rectangle().fill(p.outline).frame(height: 1)
+        } else if let autoLaunchBanner {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .tint(p.onPrimaryContainer)
+                Text(autoLaunchBanner)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.onPrimaryContainer)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(p.primaryContainer)
+            Rectangle().fill(p.outline).frame(height: 1)
+        }
+    }
+
+    private func handleShortcutLaunch(query: String) async {
+        if store.apps.isEmpty {
+            store.reload()
+        }
+        guard let app = router.resolveApp(for: query, in: store.apps) else {
+            HengeLog.log("shortcut", "no imported app matched \(query)")
+            return
+        }
+        section = .apps
+        selectedAppID = app.id
+
+        if activeGUIApp?.id == app.id {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                isGUIMinimized = false
+            }
+            return
+        }
+
+        if app.canOpenWindowed && activeGUIApp == nil && henge_tl_ran_program() == 0 {
+            if !JITBootstrap.ready {
+                autoLaunchBanner = "Waiting for JIT to launch \(app.name)…"
+                for _ in 0..<150 {
+                    if JITBootstrap.ready { break }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                autoLaunchBanner = nil
+            }
+            if JITBootstrap.ready {
+                MacAppLaunchProfile.applySaved(for: app)
+                activeGUIApp = app
+                isGUIMinimized = false
             }
         }
     }
@@ -353,9 +482,23 @@ struct MacRunnerShellView: View {
 
                 // Right inspector column
                 if let app = selectedApp {
-                    M3AppInspectorView(app: app, p: p, onDeleted: {
-                        selectedAppID = store.apps.first(where: { $0.id != app.id })?.id
-                    })
+                    M3AppInspectorView(
+                        app: app,
+                        p: p,
+                        activeGUIApp: activeGUIApp,
+                        onLaunchGUI: { launched in
+                            activeGUIApp = launched
+                            isGUIMinimized = false
+                        },
+                        onResumeGUI: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isGUIMinimized = false
+                            }
+                        },
+                        onDeleted: {
+                            selectedAppID = store.apps.first(where: { $0.id != app.id })?.id
+                        }
+                    )
                     .id(app.id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -396,8 +539,22 @@ struct MacRunnerShellView: View {
             }
             .background(p.canvas)
             .navigationDestination(for: MacApp.self) { app in
-                M3AppInspectorView(app: app, p: p, onDeleted: {})
-                    .navigationBarTitleDisplayMode(.inline)
+                M3AppInspectorView(
+                    app: app,
+                    p: p,
+                    activeGUIApp: activeGUIApp,
+                    onLaunchGUI: { launched in
+                        activeGUIApp = launched
+                        isGUIMinimized = false
+                    },
+                    onResumeGUI: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isGUIMinimized = false
+                        }
+                    },
+                    onDeleted: {}
+                )
+                .navigationBarTitleDisplayMode(.inline)
             }
         }
     }
@@ -507,15 +664,15 @@ struct MacRunnerShellView: View {
     }
 
     private func appCard(app: MacApp, selected: Bool) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(selected ? p.primary.opacity(0.22) : p.surfaceHigh)
-                    .frame(width: 44, height: 44)
-                Image(systemName: app.kindSymbol)
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(selected ? p.onPrimaryContainer : p.primary)
-            }
+        let isRunningGUI = activeGUIApp?.id == app.id
+        return HStack(spacing: 12) {
+            MacAppIconView(
+                app: app,
+                size: 44,
+                cornerRadius: 12,
+                fallbackBg: selected ? p.primary.opacity(0.22) : p.surfaceHigh,
+                fallbackFg: selected ? p.onPrimaryContainer : p.primary
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(app.name)
@@ -530,11 +687,19 @@ struct MacRunnerShellView: View {
 
             Spacer(minLength: 4)
 
-            Text(app.canRun ? "CLI" : (app.arm64 ? "ARM64" : "x86_64"))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(selected ? p.onPrimaryContainer : p.textSecondary)
-                .padding(.horizontal, 9).padding(.vertical, 4)
-                .background(selected ? p.primary.opacity(0.18) : p.surfaceHigh, in: Capsule())
+            if isRunningGUI {
+                Text("LIVE")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(p.successFg)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(p.successBg, in: Capsule())
+            } else {
+                Text(app.canRun ? "CLI" : (app.arm64 ? "ARM64" : "x86_64"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(selected ? p.onPrimaryContainer : p.textSecondary)
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .background(selected ? p.primary.opacity(0.18) : p.surfaceHigh, in: Capsule())
+            }
         }
         .padding(14)
         .background(selected ? p.primaryContainer : p.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -576,11 +741,90 @@ struct MacRunnerShellView: View {
     }
 }
 
+// MARK: - Saved Launch Profile Helper
+
+enum MacAppLaunchProfile {
+    static func keyPrefix(for app: MacApp) -> String {
+        let raw = app.identifier.isEmpty ? app.name : app.identifier
+        let safe = raw.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
+        return "henge.tl.profile.\(safe)."
+    }
+
+    static func isolatedHomeDirectory(for app: MacApp) -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let raw = app.identifier.isEmpty ? app.name : app.identifier
+        let safe = raw.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
+        return docs.appendingPathComponent("Mac Apps Data", isDirectory: true).appendingPathComponent(safe, isDirectory: true)
+    }
+
+    static func applySaved(for app: MacApp) {
+        let d = UserDefaults.standard
+        let k = keyPrefix(for: app)
+        let poolMB = d.object(forKey: k + "poolMB") != nil ? d.integer(forKey: k + "poolMB") : max(4096, d.integer(forKey: "henge.tl.poolMB"))
+        let cpuCores = d.object(forKey: k + "cpuCores") != nil ? d.integer(forKey: k + "cpuCores") : (d.object(forKey: "henge.tl.cpuCores") != nil ? d.integer(forKey: "henge.tl.cpuCores") : 4)
+        let gpuCores = d.object(forKey: k + "gpuCores") != nil ? d.integer(forKey: k + "gpuCores") : (d.object(forKey: "henge.tl.gpuCores") != nil ? d.integer(forKey: "henge.tl.gpuCores") : 6)
+        let isolatedHome = d.object(forKey: k + "isolatedHome") == nil ? true : d.bool(forKey: k + "isolatedHome")
+        let spoofXbox = d.object(forKey: k + "spoofXboxController") == nil ? true : d.bool(forKey: k + "spoofXboxController")
+        let customArgs = d.string(forKey: k + "customArgs") ?? ""
+        let customEnv = d.string(forKey: k + "customEnv") ?? ""
+
+        apply(
+            app: app,
+            poolMB: poolMB,
+            cpuCores: cpuCores,
+            gpuCores: gpuCores,
+            isolatedHome: isolatedHome,
+            spoofXboxController: spoofXbox,
+            customArgs: customArgs,
+            customEnv: customEnv
+        )
+    }
+
+    static func apply(
+        app: MacApp,
+        poolMB: Int,
+        cpuCores: Int,
+        gpuCores: Int,
+        isolatedHome: Bool,
+        spoofXboxController: Bool,
+        customArgs: String,
+        customEnv: String
+    ) {
+        let clampedMB = min(max(Device.memoryChoicesMB.lowerBound, poolMB), Device.memoryChoicesMB.upperBound)
+        setenv("TL_MEM_MB", String(clampedMB), 1)
+        setenv("TL_MEM_GB", String(max(1, clampedMB / 1024)), 1)
+        setenv("TL_CYBERPUNK_POOL_MB", String(clampedMB), 1)
+        setenv("TL_CYBERPUNK_POOL_GB", String(max(4, min(16, (clampedMB / 4096) * 4))), 1)
+        if cpuCores > 0 { setenv("TL_CPU_CORES", String(cpuCores), 1) } else { unsetenv("TL_CPU_CORES") }
+        if gpuCores > 0 { setenv("TL_GPU_CORES", String(gpuCores), 1) } else { unsetenv("TL_GPU_CORES") }
+        setenv("HENGE_TL_GC_SPOOF", spoofXboxController ? "1" : "0", 1)
+        if isolatedHome {
+            let homeURL = isolatedHomeDirectory(for: app)
+            try? FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+            setenv("HENGE_TL_HOME", homeURL.path, 1)
+        } else {
+            unsetenv("HENGE_TL_HOME")
+        }
+        let trimmedArgs = customArgs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedArgs.isEmpty { setenv("HENGE_TL_EXTRA_ARGS", trimmedArgs, 1) } else { unsetenv("HENGE_TL_EXTRA_ARGS") }
+        for rawLine in customEnv.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty { setenv(key, val, 1) }
+        }
+    }
+}
+
 // MARK: - Concept D App Inspector & Launcher
 
 private struct M3AppInspectorView: View {
     let app: MacApp
     let p: M3Palette
+    let activeGUIApp: MacApp?
+    let onLaunchGUI: (MacApp) -> Void
+    let onResumeGUI: () -> Void
     let onDeleted: () -> Void
 
     @ObservedObject private var store = MacAppsStore.shared
@@ -590,7 +834,7 @@ private struct M3AppInspectorView: View {
     @State private var output = ""
     @State private var resultText: String?
     @State private var confirmDelete = false
-    @State private var showScreen = false
+    @State private var showShortcutSheet = false
 
     @AppStorage("henge.tl.poolMB") private var poolMB = 4096
     @AppStorage("henge.tl.cpuCores") private var cpuCores = 4
@@ -606,9 +850,7 @@ private struct M3AppInspectorView: View {
     @State private var profileLoaded = false
 
     private var profileKeyPrefix: String {
-        let raw = app.identifier.isEmpty ? app.name : app.identifier
-        let safe = raw.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
-        return "henge.tl.profile.\(safe)."
+        MacAppLaunchProfile.keyPrefix(for: app)
     }
 
     private func loadAppProfile() {
@@ -645,11 +887,13 @@ private struct M3AppInspectorView: View {
         d.set(customEnv, forKey: k + "customEnv")
     }
 
-    private var isolatedHomeDirectory: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let raw = app.identifier.isEmpty ? app.name : app.identifier
-        let safe = raw.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
-        return docs.appendingPathComponent("Mac Apps Data", isDirectory: true).appendingPathComponent(safe, isDirectory: true)
+    private var isThisGUIRunning: Bool {
+        activeGUIApp?.id == app.id
+    }
+
+    private var isAnotherGUIRunning: Bool {
+        if let activeGUIApp, activeGUIApp.id != app.id { return true }
+        return app.canOpenWindowed && henge_tl_ran_program() != 0 && !isThisGUIRunning
     }
 
     var body: some View {
@@ -658,14 +902,13 @@ private struct M3AppInspectorView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     // Hero header
                     HStack(spacing: 16) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(p.primaryContainer)
-                                .frame(width: 64, height: 64)
-                            Image(systemName: app.kindSymbol)
-                                .font(.system(size: 28, weight: .semibold))
-                                .foregroundStyle(p.onPrimaryContainer)
-                        }
+                        MacAppIconView(
+                            app: app,
+                            size: 64,
+                            cornerRadius: 18,
+                            fallbackBg: p.primaryContainer,
+                            fallbackFg: p.onPrimaryContainer
+                        )
                         VStack(alignment: .leading, spacing: 4) {
                             Text(app.name)
                                 .font(.system(size: 24, weight: .bold))
@@ -675,9 +918,9 @@ private struct M3AppInspectorView: View {
                                 .foregroundStyle(p.textSecondary)
                             HStack(spacing: 8) {
                                 statusChip(
-                                    text: app.canRun ? "CLI Ready" : (app.canOpenWindowed ? "GUI AppKit" : "Experimental"),
-                                    bg: app.canRun || app.canOpenWindowed ? p.successBg : p.warnBg,
-                                    fg: app.canRun || app.canOpenWindowed ? p.successFg : p.warnFg
+                                    text: isThisGUIRunning ? "Running Live" : (app.canRun ? "CLI Ready" : (app.canOpenWindowed ? "GUI AppKit" : "Experimental")),
+                                    bg: (isThisGUIRunning || app.canRun || app.canOpenWindowed) ? p.successBg : p.warnBg,
+                                    fg: (isThisGUIRunning || app.canRun || app.canOpenWindowed) ? p.successFg : p.warnFg
                                 )
                                 if !Entitlements.increasedMemory {
                                     statusChip(text: "Standard RAM", bg: p.warnBg, fg: p.warnFg)
@@ -686,21 +929,40 @@ private struct M3AppInspectorView: View {
                             .padding(.top, 2)
                         }
                         Spacer()
-                        Button(role: .destructive) {
-                            confirmDelete = true
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(p.dangerFg)
-                                .frame(width: 40, height: 40)
-                                .background(p.surface, in: Circle())
-                                .overlay(Circle().stroke(p.outline, lineWidth: 1))
+                        HStack(spacing: 8) {
+                            Button {
+                                showShortcutSheet = true
+                            } label: {
+                                Image(systemName: "plus.app")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(p.primary)
+                                    .frame(width: 40, height: 40)
+                                    .background(p.surface, in: Circle())
+                                    .overlay(Circle().stroke(p.outline, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Add Home Screen Shortcut")
+
+                            Button(role: .destructive) {
+                                confirmDelete = true
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(p.dangerFg)
+                                    .frame(width: 40, height: 40)
+                                    .background(p.surface, in: Circle())
+                                    .overlay(Circle().stroke(p.outline, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Delete App")
                         }
-                        .buttonStyle(.plain)
                     }
 
                     if app.canOpenWindowed {
                         launchProfileCard
+                    }
+
+                    if app.canOpenWindowed || app.canRun {
                         advancedCard
                     }
 
@@ -715,17 +977,27 @@ private struct M3AppInspectorView: View {
             if app.canOpenWindowed || app.canRun {
                 VStack(spacing: 0) {
                     Rectangle().fill(p.outline).frame(height: 1)
-                    HStack(spacing: 12) {
+                    VStack(spacing: 8) {
+                        if isAnotherGUIRunning, let activeGUIApp {
+                            Text("Another GUI app (\(activeGUIApp.name)) is currently active. Close MacRunner to switch GUI apps, or run CLI tools concurrently.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.textSecondary)
+                                .multilineTextAlignment(.center)
+                        }
                         Button {
                             if app.canOpenWindowed {
-                                launchWindowed()
+                                if isThisGUIRunning {
+                                    onResumeGUI()
+                                } else {
+                                    launchWindowed()
+                                }
                             } else {
                                 runCLI()
                             }
                         } label: {
                             HStack(spacing: 8) {
-                                Image(systemName: running ? "hourglass" : "play.fill")
-                                Text(running ? "Running…" : "Launch \(app.name)")
+                                Image(systemName: isThisGUIRunning ? "arrow.up.left.and.arrow.down.right" : (running ? "hourglass" : "play.fill"))
+                                Text(isThisGUIRunning ? "Resume \(app.name)" : (running ? "Running…" : (app.canRun ? "Run \(app.name)" : "Launch \(app.name)")))
                                     .font(.system(size: 16, weight: .semibold))
                             }
                             .foregroundStyle(p.onPrimary)
@@ -734,8 +1006,8 @@ private struct M3AppInspectorView: View {
                             .background(p.primary, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .disabled(running || henge_tl_ran_program() != 0)
-                        .opacity((running || henge_tl_ran_program() != 0) ? 0.5 : 1.0)
+                        .disabled(app.canOpenWindowed ? isAnotherGUIRunning : running)
+                        .opacity((app.canOpenWindowed ? isAnotherGUIRunning : running) ? 0.5 : 1.0)
                     }
                     .padding(.horizontal, 20)
                     .padding(.vertical, 14)
@@ -746,7 +1018,9 @@ private struct M3AppInspectorView: View {
         .background(p.canvas)
         .onAppear { loadAppProfile() }
         .onDisappear { saveAppProfile() }
-        .fullScreenCover(isPresented: $showScreen) { MacAppScreen(app: app) }
+        .sheet(isPresented: $showShortcutSheet) {
+            M3ShortcutSheet(app: app, p: p)
+        }
         .confirmationDialog(L10n.format("Delete \"%@\"?", app.name), isPresented: $confirmDelete, titleVisibility: .visible) {
             Button(L10n.text("Delete"), role: .destructive) {
                 store.delete(app)
@@ -919,7 +1193,7 @@ private struct M3AppInspectorView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(p.primary)
             }
-            Text(output.isEmpty ? "Tap Launch below to run this command-line executable." : output)
+            Text(output.isEmpty ? "Tap Run below to execute this CLI tool. CLI tools can run alongside a minimized GUI app (e.g. tsh proxy db --tunnel + DBX)." : output)
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundStyle(p.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -940,36 +1214,27 @@ private struct M3AppInspectorView: View {
             .background(bg, in: Capsule())
     }
 
-    private func launchWindowed() {
+    private func applyCurrentProfile() {
         saveAppProfile()
-        let clampedMB = min(max(Device.memoryChoicesMB.lowerBound, poolMB), Device.memoryChoicesMB.upperBound)
-        setenv("TL_MEM_MB", String(clampedMB), 1)
-        setenv("TL_MEM_GB", String(max(1, clampedMB / 1024)), 1)
-        setenv("TL_CYBERPUNK_POOL_MB", String(clampedMB), 1)
-        setenv("TL_CYBERPUNK_POOL_GB", String(max(4, min(16, (clampedMB / 4096) * 4))), 1)
-        if cpuCores > 0 { setenv("TL_CPU_CORES", String(cpuCores), 1) } else { unsetenv("TL_CPU_CORES") }
-        if gpuCores > 0 { setenv("TL_GPU_CORES", String(gpuCores), 1) } else { unsetenv("TL_GPU_CORES") }
-        setenv("HENGE_TL_GC_SPOOF", spoofXboxController ? "1" : "0", 1)
-        if isolatedHome {
-            let homeURL = isolatedHomeDirectory
-            try? FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
-            setenv("HENGE_TL_HOME", homeURL.path, 1)
-        } else {
-            unsetenv("HENGE_TL_HOME")
-        }
-        let trimmedArgs = customArgs.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedArgs.isEmpty { setenv("HENGE_TL_EXTRA_ARGS", trimmedArgs, 1) } else { unsetenv("HENGE_TL_EXTRA_ARGS") }
-        for rawLine in customEnv.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
-            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
-            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-            if !key.isEmpty { setenv(key, val, 1) }
-        }
-        showScreen = true
+        MacAppLaunchProfile.apply(
+            app: app,
+            poolMB: poolMB,
+            cpuCores: cpuCores,
+            gpuCores: gpuCores,
+            isolatedHome: isolatedHome,
+            spoofXboxController: spoofXboxController,
+            customArgs: customArgs,
+            customEnv: customEnv
+        )
+    }
+
+    private func launchWindowed() {
+        applyCurrentProfile()
+        onLaunchGUI(app)
     }
 
     private func runCLI() {
+        applyCurrentProfile()
         running = true
         resultText = nil
         output = ""
@@ -984,6 +1249,128 @@ private struct M3AppInspectorView: View {
                 resultText = rc == -1 && !why.isEmpty ? "Unable to run: \(why)" : "Exited (code \(rc))."
                 running = false
             }
+        }
+    }
+}
+
+// MARK: - Home Screen Shortcut Sheet
+
+private struct M3ShortcutSheet: View {
+    let app: MacApp
+    let p: M3Palette
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    private var launchURL: URL {
+        MacRunnerLaunchRouter.shared.shortcutURL(for: app)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(spacing: 14) {
+                        MacAppIconView(
+                            app: app,
+                            size: 56,
+                            cornerRadius: 14,
+                            fallbackBg: p.primaryContainer,
+                            fallbackFg: p.onPrimaryContainer
+                        )
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Home Screen Shortcut")
+                                .font(.system(size: 19, weight: .bold))
+                                .foregroundStyle(p.textPrimary)
+                            Text("Launch \(app.name) directly with one tap.")
+                                .font(.system(size: 13))
+                                .foregroundStyle(p.textSecondary)
+                        }
+                        Spacer()
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Direct Launch URL")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(p.textSecondary)
+
+                        Text(launchURL.absoluteString)
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(p.textPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                            .background(p.surfaceHigh, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .textSelection(.enabled)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                UIPasteboard.general.string = launchURL.absoluteString
+                                copied = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                            } label: {
+                                Label(copied ? "Copied!" : "Copy URL", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(p.onPrimaryContainer)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(p.primaryContainer, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                if let shortcutsURL = URL(string: "shortcuts://create-shortcut") {
+                                    UIApplication.shared.open(shortcutsURL)
+                                }
+                            } label: {
+                                Label("Open Shortcuts", systemImage: "square.2.layers.3d")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(p.onPrimary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                                    .background(p.primary, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(18)
+                    .background(p.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(p.outline, lineWidth: 1))
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("How to Add to Home Screen")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(p.textPrimary)
+                        shortcutStep(number: "1", text: "Tap Open Shortcuts above to create a new Shortcut.")
+                        shortcutStep(number: "2", text: "Search for MacRunner → \"Launch Mac App\" and select \(app.name) (or add \"Open URLs\" with the copied URL).")
+                        shortcutStep(number: "3", text: "Tap the Share icon → \"Add to Home Screen\" and choose a name & icon.")
+                    }
+                    .padding(18)
+                    .background(p.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(p.outline, lineWidth: 1))
+                }
+                .padding(20)
+            }
+            .background(p.canvas)
+            .navigationTitle("Add Shortcut")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func shortcutStep(number: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(number)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(p.onPrimaryContainer)
+                .frame(width: 22, height: 22)
+                .background(p.primaryContainer, in: Circle())
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(p.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

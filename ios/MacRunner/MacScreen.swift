@@ -915,6 +915,9 @@ final class MacScreenHub {
 /// The full-screen place a windowed Mac app runs in: loads it, enters its main, shows its windows.
 struct MacAppScreen: View {
     let app: MacApp
+    var isMinimized: Bool = false
+    var onMinimize: (() -> Void)? = nil
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.locale) private var interfaceLocale
     @State private var status = "Loading…"
@@ -969,6 +972,18 @@ struct MacAppScreen: View {
                         .accessibilityLabel(L10n.text("Show Controls"))
                     } else {
                         HStack(spacing: 10) {
+                            if let onMinimize {
+                                Button {
+                                    PointerLock.set(false)
+                                    MacScreenHub.shared.view?.resignFirstResponder()
+                                    onMinimize()
+                                } label: {
+                                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                        .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+                                        .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+                                }
+                                .accessibilityLabel(L10n.text("Minimize to MacRunner"))
+                            }
                             Button {
                                 trackpad.toggle()
                                 MacScreenHub.shared.view?.trackpad = trackpad
@@ -1007,7 +1022,9 @@ struct MacAppScreen: View {
                         Text(loadFailure)
                             .font(.system(size: 14))
                             .foregroundStyle(.white.opacity(0.8))
-                        Button(L10n.text("Close")) { dismiss() }
+                        Button(L10n.text("Close")) {
+                            if let onClose { onClose() } else { dismiss() }
+                        }
                             .buttonStyle(.borderedProminent)
                     }
                     .padding(20)
@@ -1022,7 +1039,7 @@ struct MacAppScreen: View {
                     .background(.black.opacity(0.55), in: Capsule()).padding(16)
             }
         }
-        .statusBarHidden()
+        .statusBarHidden(!isMinimized)
         .task { await start() }
         .onDisappear { PointerLock.set(false) }
     }

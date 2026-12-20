@@ -22,6 +22,7 @@
 
 HengeDualMapping *henge_ios_jit_get_mapping(void);
 extern _Atomic int henge_tl_ran; /* henge-vm.c: no Mac starts once this is set */
+extern char **environ;
 
 #define TL_REGION (64u << 20) /* the far end of the JIT region, for a program's code */
 
@@ -217,62 +218,166 @@ static void *shim_lookup(const char *install_name, const char *symbol) {
 
 static void log_line(const char *line) { fprintf(stderr, "%s\n", line); }
 
+extern char **environ;
+
 typedef struct RunArgs {
     TlImage *exe;
     const char *path;
+    int argc;
+    const char **argv;
+    int rc;
 } RunArgs;
+
+static int parse_cli_args(const char *path, const char *extra, char **buf_out, const char ***argv_out) {
+    *buf_out = NULL;
+    size_t cap = 16;
+    const char **argv = calloc(cap, sizeof(char *));
+    int argc = 0;
+    argv[argc++] = path;
+    if (extra && *extra) {
+        char *buf = strdup(extra);
+        *buf_out = buf;
+        char *p = buf;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            if (!*p) break;
+            if ((size_t)(argc + 2) >= cap) {
+                cap *= 2;
+                argv = realloc(argv, cap * sizeof(char *));
+            }
+            char *dst = p;
+            argv[argc++] = dst;
+            char quote = 0;
+            while (*p) {
+                if (quote) {
+                    if (*p == quote) { quote = 0; p++; }
+                    else if (*p == '\\' && quote == '"' && p[1]) { p++; *dst++ = *p++; }
+                    else *dst++ = *p++;
+                } else if (*p == '"' || *p == '\'') {
+                    quote = *p++;
+                } else if (*p == '\\' && p[1]) {
+                    p++; *dst++ = *p++;
+                } else if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+                    p++; break;
+                } else {
+                    *dst++ = *p++;
+                }
+            }
+            *dst = '\0';
+        }
+    }
+    argv[argc] = NULL;
+    *argv_out = argv;
+    return argc;
+}
 
 static void *run_thread(void *opaque) {
     RunArgs *a = opaque;
-    const char *argv[] = {a->path, NULL};
-    static char home[1100];
-    const char *tmp = getenv("TMPDIR");
-    snprintf(home, sizeof home, "HOME=%s", tmp && *tmp ? tmp : "/tmp"); /* the app's own temporary folder on iOS */
-    const char *envp[] = {home, NULL};
-    atomic_store(&exit_code, tl_run_main(a->exe, 1, argv, envp));
+    size_t n = 0;
+    if (environ) {
+        while (environ[n]) n++;
+    }
+    const char **envp = calloc(n + 3, sizeof(char *));
+    size_t k = 0;
+    int has_home = 0;
+    const char *custom_home = getenv("HENGE_TL_HOME");
+    char home_buf[1100];
+    if (custom_home && *custom_home) {
+        snprintf(home_buf, sizeof home_buf, "HOME=%s", custom_home);
+        envp[k++] = home_buf;
+        has_home = 1;
+    }
+    if (environ) {
+        for (size_t i = 0; i < n; i++) {
+            if (strncmp(environ[i], "HOME=", 5) == 0) {
+                if (has_home) continue;
+                has_home = 1;
+            }
+            envp[k++] = environ[i];
+        }
+    }
+    if (!has_home) {
+        const char *tmp = getenv("TMPDIR");
+        snprintf(home_buf, sizeof home_buf, "HOME=%s", tmp && *tmp ? tmp : "/tmp");
+        envp[k++] = home_buf;
+    }
+    envp[k] = NULL;
+    a->rc = tl_run_main(a->exe, a->argc, a->argv, envp);
+    free(envp);
     fflush(NULL);
     return NULL;
 }
 
-/* One program per launch: the loader has no unloading, and the Objective-C and Swift runtimes keep pointing at what
-   a program registered, so a second one cannot reuse the region (nor, with the same classes, share the runtimes). */
+/* GUI apps set runs=1 via henge_tl_mark_ran(); CLI tools can run multiple times
+   and concurrently alongside a GUI app (e.g. `tsh proxy db` + `DBX`). */
 static _Atomic int runs;
 int henge_tl_ran_program(void) { return atomic_load(&runs); }
 void henge_tl_mark_ran(void) { atomic_store(&runs, 1); }
 
+#define TL_CLI_SLOTS 4
+static pthread_mutex_t g_cli_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    char path[1024];
+    TlImage *exe;
+} g_cli_cache[TL_CLI_SLOTS];
+static int g_cli_used = 0;
+
 int henge_tl_run(const char *path, const char *out_path, char *err, size_t errlen) {
-    if (atomic_load(&runs)) return snprintf(err, errlen, "One program per launch: quit Henge (swipe it away) and open it again to run another."), -1;
     int vm = henge_vm_state();
     if (vm == 1 || vm == 3 || vm == 4) return snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once."), -1;
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
     if (!jit || !jit->rw_addr || !jit->rx_addr) return snprintf(err, errlen, "Turn on JIT first."), -1;
     if (jit->size < 4 * (size_t)TL_REGION) return snprintf(err, errlen, "The JIT region is too small."), -1;
-    TlHost host;
-    memset(&host, 0, sizeof host);
-    size_t at = jit->size - TL_REGION;
-    tl_host_init_region(&host, jit->rx_addr + at, jit->rw_addr + at, TL_REGION);
-    host.map_install_name = tl_ios_map_install_name;
-    host.shim_lookup = shim_lookup;
-    host.log = log_line;
-    /* From here part of the JIT region may be remapped for the program's data: no Mac in this launch. */
-    atomic_store(&henge_tl_ran, 1);
-    atomic_store(&runs, 1);
-    fprintf(stderr, "henge: tl: loading %s\n", path);
-    TlImage *exe = tl_load(&host, path, err, errlen);
-    if (!exe) {
-        fprintf(stderr, "henge: tl: %s\n", err);
-        return -1;
+
+    TlImage *exe = NULL;
+    pthread_mutex_lock(&g_cli_lock);
+    for (int i = 0; i < g_cli_used; i++) {
+        if (strcmp(g_cli_cache[i].path, path) == 0) {
+            exe = g_cli_cache[i].exe;
+            break;
+        }
     }
-    fprintf(stderr, "henge: tl: loaded at %p, %zu bytes, %d missing symbols\n", tl_image_base(exe), tl_image_size(exe), tl_missing_count());
-    /* Not tl_adopt_main_bundle: it hands the whole process's main bundle to the program, and Henge reads its own
-       (resources, its build) for the rest of the launch. A program without windows gets by without; an app with
-       windows will need it, with Henge's own reads kept apart first. */
-    int out = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    fflush(NULL);
-    int saved1 = dup(1), saved2 = dup(2);
-    if (out >= 0) dup2(out, 1), dup2(out, 2);
-    atomic_store(&exit_code, -1);
-    RunArgs a = {exe, path};
+    if (!exe) {
+        if (g_cli_used >= TL_CLI_SLOTS) {
+            pthread_mutex_unlock(&g_cli_lock);
+            return snprintf(err, errlen, "Maximum %d distinct CLI binaries per launch reached.", TL_CLI_SLOTS), -1;
+        }
+        int slot = g_cli_used;
+        size_t at = jit->size - (size_t)(slot + 1) * TL_REGION;
+        TlHost host;
+        memset(&host, 0, sizeof host);
+        tl_host_init_region(&host, jit->rx_addr + at, jit->rw_addr + at, TL_REGION);
+        host.map_install_name = tl_ios_map_install_name;
+        host.shim_lookup = shim_lookup;
+        host.log = log_line;
+        fprintf(stderr, "henge: tl: loading CLI slot %d: %s\n", slot, path);
+        exe = tl_load(&host, path, err, errlen);
+        if (!exe) {
+            pthread_mutex_unlock(&g_cli_lock);
+            fprintf(stderr, "henge: tl: %s\n", err);
+            return -1;
+        }
+        strlcpy(g_cli_cache[slot].path, path, sizeof(g_cli_cache[slot].path));
+        g_cli_cache[slot].exe = exe;
+        g_cli_used++;
+        fprintf(stderr, "henge: tl: loaded CLI at %p, %zu bytes, %d missing symbols\n", tl_image_base(exe), tl_image_size(exe), tl_missing_count());
+    }
+    pthread_mutex_unlock(&g_cli_lock);
+
+    char *arg_buf = NULL;
+    const char **argv = NULL;
+    int argc = parse_cli_args(path, getenv("HENGE_TL_EXTRA_ARGS"), &arg_buf, &argv);
+
+    int out = -1, saved1 = -1, saved2 = -1;
+    if (out_path && *out_path) {
+        out = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        fflush(NULL);
+        saved1 = dup(1);
+        saved2 = dup(2);
+        if (out >= 0) dup2(out, 1), dup2(out, 2);
+    }
+
+    RunArgs a = {exe, path, argc, argv, -1};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
@@ -280,14 +385,17 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
     int started = pthread_create(&t, &attr, run_thread, &a) == 0;
     pthread_attr_destroy(&attr);
     if (started) pthread_join(t, NULL);
+
     fflush(NULL);
     if (saved1 >= 0) dup2(saved1, 1), close(saved1);
     if (saved2 >= 0) dup2(saved2, 2), close(saved2);
     if (out >= 0) close(out);
+    free(argv);
+    free(arg_buf);
+
     if (!started) return snprintf(err, errlen, "No thread for the program."), -1;
-    int code = atomic_load(&exit_code);
-    fprintf(stderr, "henge: tl: %s returned %d\n", path, code);
-    return code;
+    fprintf(stderr, "henge: tl: %s returned %d\n", path, a.rc);
+    return a.rc;
 }
 
 
