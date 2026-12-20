@@ -109,6 +109,7 @@ struct MacRunnerShellView: View {
     @State private var activeGUIApp: MacApp?
     @State private var isGUIMinimized = false
     @State private var autoLaunchBanner: String?
+    @State private var shortcutModalApp: MacApp?
 
     private var p: M3Palette { M3Palette(scheme: colorScheme) }
     private var isRegular: Bool { sizeClass == .regular }
@@ -161,6 +162,31 @@ struct MacRunnerShellView: View {
             }
             .background(p.canvas.ignoresSafeArea())
 
+            if let modalApp = shortcutModalApp {
+                ZStack {
+                    Color.black.opacity(0.55)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.16)) { shortcutModalApp = nil }
+                        }
+
+                    M3ShortcutSheet(app: modalApp, p: p, onClose: {
+                        withAnimation(.easeInOut(duration: 0.16)) { shortcutModalApp = nil }
+                    })
+                    .frame(maxWidth: 480)
+                    .frame(maxHeight: 560)
+                    .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 28, style: .continuous)
+                            .stroke(p.outline, lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.35), radius: 28, y: 12)
+                    .padding(24)
+                }
+                .zIndex(50)
+                .transition(.opacity)
+            }
+
             if let active = activeGUIApp {
                 MacAppScreen(
                     app: active,
@@ -179,6 +205,7 @@ struct MacRunnerShellView: View {
                 .opacity(isGUIMinimized ? 0 : 1)
                 .allowsHitTesting(!isGUIMinimized)
                 .accessibilityHidden(isGUIMinimized)
+                .zIndex(100)
             }
         }
         .fileImporter(
@@ -495,6 +522,11 @@ struct MacRunnerShellView: View {
                                 isGUIMinimized = false
                             }
                         },
+                        onShowShortcut: { target in
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                shortcutModalApp = target
+                            }
+                        },
                         onDeleted: {
                             selectedAppID = store.apps.first(where: { $0.id != app.id })?.id
                         }
@@ -550,6 +582,11 @@ struct MacRunnerShellView: View {
                     onResumeGUI: {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             isGUIMinimized = false
+                        }
+                    },
+                    onShowShortcut: { target in
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            shortcutModalApp = target
                         }
                     },
                     onDeleted: {}
@@ -826,6 +863,7 @@ private struct M3AppInspectorView: View {
     let activeGUIApp: MacApp?
     let onLaunchGUI: (MacApp) -> Void
     let onResumeGUI: () -> Void
+    let onShowShortcut: (MacApp) -> Void
     let onDeleted: () -> Void
 
     @ObservedObject private var store = MacAppsStore.shared
@@ -835,7 +873,6 @@ private struct M3AppInspectorView: View {
     @State private var output = ""
     @State private var resultText: String?
     @State private var confirmDelete = false
-    @State private var showShortcutSheet = false
 
     @AppStorage("henge.tl.poolMB") private var poolMB = 4096
     @AppStorage("henge.tl.cpuCores") private var cpuCores = 4
@@ -932,7 +969,7 @@ private struct M3AppInspectorView: View {
                         Spacer()
                         HStack(spacing: 8) {
                             Button {
-                                showShortcutSheet = true
+                                onShowShortcut(app)
                             } label: {
                                 Image(systemName: "plus.app")
                                     .font(.system(size: 15, weight: .semibold))
@@ -1019,9 +1056,6 @@ private struct M3AppInspectorView: View {
         .background(p.canvas)
         .onAppear { loadAppProfile() }
         .onDisappear { saveAppProfile() }
-        .sheet(isPresented: $showShortcutSheet) {
-            M3ShortcutSheet(app: app, p: p)
-        }
         .confirmationDialog(L10n.format("Delete \"%@\"?", app.name), isPresented: $confirmDelete, titleVisibility: .visible) {
             Button(L10n.text("Delete"), role: .destructive) {
                 store.delete(app)
@@ -1259,7 +1293,7 @@ private struct M3AppInspectorView: View {
 private struct M3ShortcutSheet: View {
     let app: MacApp
     let p: M3Palette
-    @Environment(\.dismiss) private var dismiss
+    let onClose: () -> Void
     @State private var copied = false
 
     private var launchURL: URL {
@@ -1274,7 +1308,7 @@ private struct M3ShortcutSheet: View {
                     .foregroundStyle(p.textPrimary)
                 Spacer()
                 Button {
-                    dismiss()
+                    onClose()
                 } label: {
                     Text("Done")
                         .font(.system(size: 14, weight: .semibold))
@@ -1374,8 +1408,7 @@ private struct M3ShortcutSheet: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(p.canvas.ignoresSafeArea())
-        .presentationDetents([.medium, .large])
+        .background(p.canvas)
     }
 
     private func shortcutStep(number: String, text: String) -> some View {
