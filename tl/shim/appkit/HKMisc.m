@@ -2468,12 +2468,25 @@ static BOOL g_customize_touch_bar_item;
 @protocol NSControlTextEditingDelegate <NSObject>
 @end
 
+@protocol NSAppearanceCustomization <NSObject>
+@end
+
+@protocol NSStandardKeyBindingResponding <NSObject>
+@end
+
+@protocol NSDraggingInfo <NSObject>
+@end
+
+@protocol NSAccessibility <NSObject>
+@end
+
 @interface HKAppKitProtocolAnchor : NSObject <
     NSTextInputClient,
     NSWindowDelegate,
     NSApplicationDelegate,
     NSDraggingDestination,
     NSDraggingSource,
+    NSDraggingInfo,
     NSMenuDelegate,
     NSUserInterfaceValidations,
     NSOpenSavePanelDelegate,
@@ -2487,7 +2500,10 @@ static BOOL g_customize_touch_bar_item;
     NSTextFieldDelegate,
     NSTextViewDelegate,
     NSPopoverDelegate,
-    NSControlTextEditingDelegate
+    NSControlTextEditingDelegate,
+    NSAppearanceCustomization,
+    NSStandardKeyBindingResponding,
+    NSAccessibility
 >
 @end
 
@@ -2498,6 +2514,7 @@ static BOOL g_customize_touch_bar_item;
     (void)@protocol(NSApplicationDelegate);
     (void)@protocol(NSDraggingDestination);
     (void)@protocol(NSDraggingSource);
+    (void)@protocol(NSDraggingInfo);
     (void)@protocol(NSMenuDelegate);
     (void)@protocol(NSUserInterfaceValidations);
     (void)@protocol(NSOpenSavePanelDelegate);
@@ -2512,6 +2529,9 @@ static BOOL g_customize_touch_bar_item;
     (void)@protocol(NSTextViewDelegate);
     (void)@protocol(NSPopoverDelegate);
     (void)@protocol(NSControlTextEditingDelegate);
+    (void)@protocol(NSAppearanceCustomization);
+    (void)@protocol(NSStandardKeyBindingResponding);
+    (void)@protocol(NSAccessibility);
 }
 @end
 

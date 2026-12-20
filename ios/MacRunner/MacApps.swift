@@ -35,8 +35,8 @@ struct MacApp: Identifiable, Hashable {
     }
 
     var canRun: Bool { kind == Int32(HENGE_TL_PROGRAM.rawValue) }
-    /// An AppKit app opens against Henge's own AppKit (experimental: browsers built on Chromium are what it is made for).
-    var canOpenWindowed: Bool { kind == Int32(HENGE_TL_APPKIT.rawValue) && arm64 }
+    /// Any arm64 GUI app (AppKit, SwiftUI, Catalyst) can be launched experimentally through the translation layer.
+    var canOpenWindowed: Bool { arm64 && !canRun }
 
     var verdict: (title: String, detail: String) {
         switch UInt32(kind) {

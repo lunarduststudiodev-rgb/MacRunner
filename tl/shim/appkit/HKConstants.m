@@ -3,6 +3,9 @@
    them by value: attribute names, UTIs, AX strings... */
 #import "HKShim.h"
 
+/* macOS 14 Sonoma AppKit version number so winit/egui/WordCraft/etc. take modern code paths. */
+double NSAppKitVersionNumber = 2487.0;
+
 /* ---- Accessibility: attributes, roles, actions, notifications and keys, with the AX strings AppKit gives them ---- */
 NSString *const NSAccessibilityAnnouncementKey = @"AXAnnouncementKey";
 NSString *const NSAccessibilityAnnouncementRequestedNotification = @"AXAnnouncementRequested";
