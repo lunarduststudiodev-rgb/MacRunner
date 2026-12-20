@@ -807,6 +807,7 @@ enum MacAppLaunchProfile {
         }
         let trimmedArgs = customArgs.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedArgs.isEmpty { setenv("HENGE_TL_EXTRA_ARGS", trimmedArgs, 1) } else { unsetenv("HENGE_TL_EXTRA_ARGS") }
+        setenv("RUST_BACKTRACE", "1", 0)
         for rawLine in customEnv.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }

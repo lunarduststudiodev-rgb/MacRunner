@@ -222,67 +222,49 @@ enum HengeLog {
         let fatal: [Int32] = [SIGSEGV, SIGABRT, SIGILL, SIGFPE, SIGSYS]
         for sig in fatal {
             signal(sig) { received in
-                // Async-signal-safe only: write(2) straight to the fds, no
-                // allocation, no locks, no Swift runtime.
-                let msg = "\n*** FATAL SIGNAL \(received) -- process is dying ***\n"
-                msg.withCString { p in
-                    let n = strlen(p)
-                    if HengeLog.rawLogFD >= 0 { _ = write(HengeLog.rawLogFD, p, n) }
+                // Async-signal-safe only: zero heap allocations, no locks.
+                let prefix: StaticString = "\n*** FATAL SIGNAL "
+                let suffix: StaticString = " -- process is dying ***\n--- backtrace ---\n"
+                let dst = HengeLog.crashBuf.assumingMemoryBound(to: UInt8.self)
+                var pos = 0
+                for i in 0..<prefix.utf8CodeUnitCount {
+                    dst[pos] = prefix.utf8Start[i]; pos += 1
                 }
-                // Drain whatever C wrote but the reader thread never got to.
-                //
-                // QEMU's own abort messages -- assertion text, error_report --
-                // go to stderr, which is a pipe read by a thread. When the
-                // process aborts, that thread has usually not been scheduled
-                // since the write, so the message dies in the pipe buffer and
-                // the log shows the fatal signal with nothing before it. That
-                // happened on the first virtio-sound boot and cost the whole
-                // diagnosis: a correct command line, a device that exists, and
-                // no reason given.
-                //
-                // read(2) and write(2) are async-signal-safe; the non-blocking
-                // flag is what stops this hanging when the pipe is empty.
-                if HengeLog.pipeReadFD >= 0 {
-                    // Reading a file now, so this cannot block and cannot
-                    // miss anything: whatever the tailer has not reached is
-                    // still on disk at this descriptor's offset.
-                    // A buffer allocated up front, because this one did not
-                    // work: creating an array here allocates, and abort() can
-                    // be raised while the allocator's lock is held -- so the
-                    // drain deadlocked inside malloc and took the fsync with
-                    // it. The marker was written and nothing after it, which
-                    // looked exactly like "QEMU printed nothing".
-                    while true {
-                        let n = read(HengeLog.pipeReadFD, HengeLog.crashBuf, 8192)
-                        if n <= 0 { break }
-                        if HengeLog.rawLogFD >= 0 {
-                            _ = write(HengeLog.rawLogFD, HengeLog.crashBuf, n)
-                        }
-                    }
+                let v = received < 0 ? 0 : Int(received)
+                if v >= 10 {
+                    dst[pos] = UInt8(48 + (v / 10) % 10); pos += 1
                 }
-                // Where it died.
-                //
-                // Six months of "FATAL SIGNAL 11" with no frames is six months
-                // of guessing which of QEMU, ANGLE, the audio ring or our own
-                // Swift was at fault. backtrace_symbols_fd is documented
-                // async-signal-safe and writes straight to a descriptor, which
-                // is the only reason it can be used here -- and the frame
-                // buffer is taken at startup because nothing in a signal
-                // handler may allocate.
+                dst[pos] = UInt8(48 + (v % 10)); pos += 1
+                for i in 0..<suffix.utf8CodeUnitCount {
+                    dst[pos] = suffix.utf8Start[i]; pos += 1
+                }
+
+                let nFrames = backtrace(HengeLog.crashFrames, 64)
+
+                // Write to idream-native.log (pipeWriteFD) FIRST so replayPreviousNativeLog()
+                // ALWAYS preserves the crash and backtrace on the next launch.
+                if HengeLog.pipeWriteFD >= 0 {
+                    _ = write(HengeLog.pipeWriteFD, dst, pos)
+                    backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.pipeWriteFD)
+                    fsync(HengeLog.pipeWriteFD)
+                }
+
                 if HengeLog.rawLogFD >= 0 {
-                    let header = "\n--- backtrace ---\n"
-                    header.withCString { p in
-                        _ = write(HengeLog.rawLogFD, p, strlen(p))
-                    }
-                    let n = backtrace(HengeLog.crashFrames, 64)
-                    backtrace_symbols_fd(HengeLog.crashFrames, n, HengeLog.rawLogFD)
+                    _ = write(HengeLog.rawLogFD, dst, pos)
+                    backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.rawLogFD)
+                    fsync(HengeLog.rawLogFD)
                 }
-                if HengeLog.rawLogFD >= 0 { fsync(HengeLog.rawLogFD) }
+
                 signal(received, SIG_DFL)
                 raise(received)
             }
         }
         NSSetUncaughtExceptionHandler { ex in
+            let line = "[crash] uncaught exception: \(ex.name.rawValue) -- \(ex.reason ?? "")\n\(ex.callStackSymbols.prefix(20).joined(separator: "\n"))\n"
+            if HengeLog.pipeWriteFD >= 0 {
+                line.withCString { p in _ = write(HengeLog.pipeWriteFD, p, strlen(p)) }
+                fsync(HengeLog.pipeWriteFD)
+            }
             HengeLog.log("crash", "uncaught exception: \(ex.name.rawValue) -- \(ex.reason ?? "")")
             HengeLog.log("crash", ex.callStackSymbols.prefix(20).joined(separator: " | "))
             HengeLog.flushNow()
