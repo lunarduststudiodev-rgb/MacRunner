@@ -209,11 +209,10 @@ struct MacAppEntityQuery: EntityQuery {
     }
 
     private func loadEntities() async -> [MacAppEntity] {
-        let apps = await MainActor.run { MacAppsStore.shared.apps }
+        let (apps, folder) = await MainActor.run { (MacAppsStore.shared.apps, MacAppsStore.folder) }
         if !apps.isEmpty {
             return apps.map { MacAppEntity(id: $0.identifier.isEmpty ? $0.name : $0.identifier, name: $0.name) }
         }
-        let folder = MacAppsStore.folder
         let items = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         return items
             .filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension != "txt" }
