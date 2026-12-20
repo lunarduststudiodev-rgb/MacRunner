@@ -959,15 +959,14 @@ struct MacAppScreen: View {
         return resAuto ? min(active.scale, 2) : (resRetina ? 2.0 : 1.0)
     }
 
-    /// The Mac's screen in points: uses the active external monitor's native bounds when connected,
-    /// otherwise the device's long side by short side.
+    /// The Mac's screen in points: matches the active display's current bounds so apps fill the screen
+    /// edge-to-edge without black letterbox bars in portrait, landscape, Split View, or external display.
     static func screenSize() -> CGSize {
         let active = activeDisplayScreen()
         let b = active.bounds.size
-        let long = max(b.width, b.height), short = min(b.width, b.height)
         let isExternal = (active !== UIScreen.main)
-        let zoom: CGFloat = (isExternal || UIDevice.current.userInterfaceIdiom == .pad) ? 1.0 : 1.35
-        return CGSize(width: (long * zoom).rounded(), height: (short * zoom).rounded())
+        let zoom: CGFloat = (isExternal || UIDevice.current.userInterfaceIdiom == .pad) ? 1.0 : 1.25
+        return CGSize(width: max(320, (b.width * zoom).rounded()), height: max(320, (b.height * zoom).rounded()))
     }
 
     var body: some View {

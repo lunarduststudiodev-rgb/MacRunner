@@ -3640,7 +3640,11 @@ static pid_t rt_waitpid(pid_t pid, int *status, int options) {
 static void rt_exit(int code) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns ? g_procs[ns] : NULL;
-    if (!p) exit(code);
+    if (!p) {
+        tl_log("main app called exit(%d)", code);
+        fflush(NULL);
+        exit(code);
+    }
     tl_log("process %d called exit(%d)", ns, code);
     fflush(NULL);
     proc_finish(p, code & 0xFF);
@@ -3649,7 +3653,11 @@ static void rt_exit(int code) {
 static void rt__exit(int code) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns ? g_procs[ns] : NULL;
-    if (!p) _exit(code);
+    if (!p) {
+        tl_log("main app called _exit(%d)", code);
+        fflush(NULL);
+        _exit(code);
+    }
     proc_finish(p, code & 0xFF);
     pthread_exit(NULL);
 }

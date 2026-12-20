@@ -87,11 +87,33 @@ CURSOR(resizeUpCursor, 8, 8) CURSOR(resizeDownCursor, 8, 8) CURSOR(resizeUpDownC
 CURSOR(operationNotAllowedCursor, 4, 4) CURSOR(contextualMenuCursor, 4, 4) CURSOR(dragCopyCursor, 4, 4)
 CURSOR(dragLinkCursor, 4, 4) CURSOR(disappearingItemCursor, 4, 4) CURSOR(columnResizeCursor, 8, 8)
 CURSOR(rowResizeCursor, 8, 8) CURSOR(zoomInCursor, 8, 8) CURSOR(zoomOutCursor, 8, 8)
+/* Private AppKit cursor selectors used by winit / Chromium / Electron */
+CURSOR(_windowResizeNorthWestSouthEastCursor, 8, 8) CURSOR(_windowResizeNorthEastSouthWestCursor, 8, 8)
+CURSOR(_windowResizeNorthSouthCursor, 8, 8) CURSOR(_windowResizeEastWestCursor, 8, 8)
+CURSOR(_windowResizeNorthCursor, 8, 8) CURSOR(_windowResizeSouthCursor, 8, 8)
+CURSOR(_windowResizeEastCursor, 8, 8) CURSOR(_windowResizeWestCursor, 8, 8)
+CURSOR(_windowResizeNorthEastCursor, 8, 8) CURSOR(_windowResizeNorthWestCursor, 8, 8)
+CURSOR(_windowResizeSouthEastCursor, 8, 8) CURSOR(_windowResizeSouthWestCursor, 8, 8)
+CURSOR(_helpCursor, 4, 4) CURSOR(_zoomInCursor, 8, 8) CURSOR(_zoomOutCursor, 8, 8)
+CURSOR(_busyButClickableCursor, 4, 4) CURSOR(_copyDragCursor, 4, 4) CURSOR(_moveCursor, 8, 8)
+CURSOR(_notAllowedCursor, 4, 4)
 #undef CURSOR
 + (NSCursor *)columnResizeCursorInDirections:(NSUInteger)directions { return [self columnResizeCursor]; }
 + (NSCursor *)rowResizeCursorInDirections:(NSUInteger)directions { return [self rowResizeCursor]; }
 + (NSCursor *)frameResizeCursorFromPosition:(NSUInteger)position inDirections:(NSUInteger)directions {
     return [self resizeLeftRightCursor];
+}
+static NSCursor *hk_fallback_cursor(id self, SEL _cmd) {
+    (void)_cmd;
+    return [(Class)self arrowCursor];
+}
++ (BOOL)resolveClassMethod:(SEL)sel {
+    const char *name = sel_getName(sel);
+    if (name && (strstr(name, "Cursor") || strstr(name, "cursor"))) {
+        class_addMethod(object_getClass(self), sel, (IMP)hk_fallback_cursor, "@@:");
+        return YES;
+    }
+    return [super resolveClassMethod:sel];
 }
 + (NSCursor *)currentCursor { return g_cursor ?: [self arrowCursor]; }
 + (NSCursor *)currentSystemCursor { return [self currentCursor]; }

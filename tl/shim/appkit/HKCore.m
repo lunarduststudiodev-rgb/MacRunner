@@ -919,8 +919,18 @@ static void restack(void) {
         if (![out containsObject:w]) [out addObject:w];
     [g_windows setArray:out];
 }
+- (BOOL)isMovable { return YES; }
+- (void)setMovable:(BOOL)flag { (void)flag; }
 - (void)hk_show {
     BOOL was = _visible;
+    if (!was && !getenv("HENGE_TL_NO_AUTO_FULLSCREEN") &&
+        (_styleMask & (NSWindowStyleMaskTitled | NSWindowStyleMaskResizable)) != 0 &&
+        _frame.size.width >= 200 && _frame.size.height >= 150) {
+        NSRect sf = [[NSScreen mainScreen] frame];
+        if (sf.size.width > 0 && sf.size.height > 0 && !NSEqualRects(_frame, sf)) {
+            [self setFrame:sf display:YES];
+        }
+    }
     [g_windows removeObjectIdenticalTo:self];
     [g_windows addObject:self];
     restack();
