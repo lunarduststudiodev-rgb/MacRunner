@@ -3808,15 +3808,36 @@ static int builtin_output(const char *path, char *const argv[], char *out, size_
     } else if (!strcmp(tool, "/usr/bin/uname") || !strcmp(tool, "uname")) {
         if (!strcmp(arg, "-m") || !strcmp(arg, "-p")) snprintf(out, outlen, "%s\n", !strcmp(arg, "-m") ? "arm64" : "arm");
         else if (!strcmp(arg, "-r")) snprintf(out, outlen, "%s\n", release);
+        else if (!strcmp(arg, "-a")) snprintf(out, outlen, "Darwin MacRunner.local %s Darwin Kernel Version %s arm64\n", release, release);
         else if (!*arg || !strcmp(arg, "-s")) snprintf(out, outlen, "Darwin\n");
         else return -1;
+    } else if (!strcmp(tool, "/usr/sbin/scutil") || !strcmp(tool, "scutil")) {
+        if (!strcmp(arg, "--proxy")) {
+            snprintf(out, outlen, "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}\n");
+        } else if (!strcmp(arg, "--dns")) {
+            snprintf(out, outlen, "DNS configuration\n\nresolver #1\n  nameserver[0] : 1.1.1.1\n");
+        } else if (!strcmp(arg, "--get")) {
+            snprintf(out, outlen, "MacRunner\n");
+        } else {
+            snprintf(out, outlen, "Network information\n");
+        }
+    } else if (!strcmp(tool, "/bin/hostname") || !strcmp(tool, "hostname")) {
+        snprintf(out, outlen, "MacRunner.local\n");
+    } else if (!strcmp(tool, "/usr/bin/whoami") || !strcmp(tool, "whoami")) {
+        snprintf(out, outlen, "mobile\n");
+    } else if (!strcmp(tool, "/usr/bin/id") || !strcmp(tool, "id")) {
+        if (!strcmp(arg, "-u")) snprintf(out, outlen, "501\n");
+        else if (!strcmp(arg, "-un")) snprintf(out, outlen, "mobile\n");
+        else snprintf(out, outlen, "uid=501(mobile) gid=501(mobile)\n");
+    } else if (!strcmp(tool, "/usr/bin/arch") || !strcmp(tool, "arch")) {
+        snprintf(out, outlen, "arm64\n");
     } else
         return -1;
     return 0;
 }
 
 static int builtin_tool(pid_t *pid, const char *path, const void *fa, int parent_ns, char *const argv[], char *const envp[]) {
-    char out[256];
+    char out[1024];
     if (builtin_output(path, argv, out, sizeof out)) return -1;
     pthread_mutex_lock(&g_spawn_fds_lock);
     TlSpawnFds *f = fa ? spawn_fds(*(const void *const *)fa, 0) : NULL;

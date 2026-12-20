@@ -59,10 +59,10 @@ final class NativeLogTail {
         defer { try? file.close() }
         do {
             let end = try file.seekToEnd()
-            let limit: UInt64 = 8192
+            let limit: UInt64 = 32768
             try file.seek(toOffset: end > limit ? end - limit : 0)
             guard let bytes = try file.read(upToCount: Int(limit)) else { return [] }
-            return Array(String(decoding: bytes, as: UTF8.self).split(separator: "\n").suffix(40))
+            return Array(String(decoding: bytes, as: UTF8.self).split(separator: "\n").suffix(120))
         } catch { return [] }
     }
 }
