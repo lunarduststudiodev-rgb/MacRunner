@@ -2460,3 +2460,46 @@ static BOOL g_customize_touch_bar_item;
 }
 @end
 
+#if TARGET_OS_IPHONE
+#import <UIKit/UIKit.h>
+
+/* Real UIKit views (notably WKWebView / Tauri's WryWebView) can be added as
+ * subviews of AppKit NSView containers. Provide safe AppKit method bridges so
+ * NSView/NSWindow management and wry/tao setup do not throw unrecognized
+ * selector exceptions. */
+@interface UIResponder (HKAppKitCompat)
+- (void)setNextResponder:(id)responder;
+@end
+
+@implementation UIResponder (HKAppKitCompat)
+- (void)setNextResponder:(id)responder {
+    (void)responder;
+}
+@end
+
+@interface UIView (HKAppKitCompat)
+- (BOOL)wantsLayer;
+- (void)setWantsLayer:(BOOL)flag;
+- (void)registerForDraggedTypes:(NSArray *)types;
+- (void)setNeedsDisplay:(BOOL)flag;
+- (void)setPostsFrameChangedNotifications:(BOOL)flag;
+- (void)setPostsBoundsChangedNotifications:(BOOL)flag;
+- (void)setLayerContentsRedrawPolicy:(NSInteger)policy;
+- (void)setAcceptsTouchEvents:(BOOL)flag;
+- (void)setWantsBestResolutionOpenGLSurface:(BOOL)flag;
+@end
+
+@implementation UIView (HKAppKitCompat)
+- (BOOL)wantsLayer { return YES; }
+- (void)setWantsLayer:(BOOL)flag { (void)flag; }
+- (void)registerForDraggedTypes:(NSArray *)types { (void)types; }
+- (void)setNeedsDisplay:(BOOL)flag { if (flag) [self setNeedsDisplay]; }
+- (void)setPostsFrameChangedNotifications:(BOOL)flag { (void)flag; }
+- (void)setPostsBoundsChangedNotifications:(BOOL)flag { (void)flag; }
+- (void)setLayerContentsRedrawPolicy:(NSInteger)policy { (void)policy; }
+- (void)setAcceptsTouchEvents:(BOOL)flag { (void)flag; }
+- (void)setWantsBestResolutionOpenGLSurface:(BOOL)flag { (void)flag; }
+@end
+#endif
+
+
