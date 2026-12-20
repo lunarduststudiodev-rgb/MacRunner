@@ -253,7 +253,7 @@ final class MacAppsStore: ObservableObject {
 /// The list: what was brought in, and a way to bring in more.
 struct MacAppsView: View {
     @ObservedObject private var store = MacAppsStore.shared
-    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var jit = JITCoordinator.shared
     @Environment(\.locale) private var interfaceLocale
     @State private var picking = false
     @State private var pendingTar: MacTarArchive?
@@ -263,12 +263,12 @@ struct MacAppsView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    Text(L10n.text("Run select Mac programs without booting a virtual Mac using iDream's built-in translation layer. Headless command-line tools are supported; windowed apps are experimental."))
+                    Text(L10n.text("Run ARM64 macOS apps and command-line tools directly on iOS and iPadOS."))
                         .font(.system(size: 14)).foregroundStyle(Desk.dim)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 4).padding(.bottom, 12)
-                    if let busy = store.busy { NoticeRow(symbol: "arrow.down.circle.fill", text: busy) }
-                    if let problem = store.problem { NoticeRow(symbol: "exclamationmark.triangle.fill", text: problem, tint: Desk.warn) }
+                    if let busy = store.busy { NoticeRow(symbol: "arrow.down.circle.fill", text: busy).padding(.bottom, 10) }
+                    if let problem = store.problem { NoticeRow(symbol: "exclamationmark.triangle.fill", text: problem, tint: Desk.warn).padding(.bottom, 10) }
                     if !store.archives.isEmpty {
                         DeskHeading(L10n.text("Archives (.tar / .tar.gz / .tar.bz2)"))
                         ForEach(store.archives) { tar in
@@ -290,27 +290,42 @@ struct MacAppsView: View {
                         }
                     }
                     if store.apps.isEmpty && store.archives.isEmpty && store.busy == nil {
-                        VStack(spacing: 10) {
-                            Image(systemName: "shippingbox").font(.system(size: 34)).foregroundStyle(Desk.faint)
-                            Text(L10n.text("No Imported Programs")).font(.system(size: 17, weight: .semibold))
-                            Text(L10n.text("Import a .dmg or .app from the Files app, or add the built-in sample programs to test."))
+                        VStack(spacing: 12) {
+                            Image(systemName: "macwindow.badge.plus").font(.system(size: 36)).foregroundStyle(Desk.accent)
+                            Text(L10n.text("No Imported Mac Apps")).font(.system(size: 17, weight: .semibold))
+                            Text(L10n.text("Import a .dmg, .app, .tar.gz, .tar.bz2, or ARM64 binary from the Files app to get started."))
                                 .font(.system(size: 14)).foregroundStyle(Desk.dim).multilineTextAlignment(.center)
+                            Button(L10n.text("Import Mac App")) { picking = true }
+                                .buttonStyle(DeskButtonStyle())
+                                .padding(.top, 4)
                         }
                         .padding(28).frame(maxWidth: .infinity).deskCard()
                     }
                     ForEach(store.apps) { app in
                         NavigationLink(value: app) { MacAppRow(app: app) }.buttonStyle(.plain).padding(.bottom, 10)
                     }
-                    Button(L10n.text("Add Sample Programs")) { store.addSamples() }
-                        .buttonStyle(DeskButtonStyle()).padding(.top, 8)
+                    if Bundle.main.url(forResource: "tl-samples", withExtension: "dmg") != nil {
+                        Button(L10n.text("Add Sample Programs")) { store.addSamples() }
+                            .buttonStyle(DeskButtonStyle()).padding(.top, 8)
+                    }
                 }
                 .padding(.horizontal, 16).padding(.vertical, 12).deskColumn()
             }
             .background(Desk.page)
-            .navigationTitle("Mac App")
+            .navigationTitle("MacRunner")
             .navigationDestination(for: MacApp.self) { MacAppRunView(app: $0) }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(L10n.text("Done")) { dismiss() } }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { jit.showSetup = true } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(JITBootstrap.ready ? Color.green : Color.orange)
+                                .frame(width: 8, height: 8)
+                            Text(JITBootstrap.ready ? "JIT" : "Enable JIT")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button { picking = true } label: { Image(systemName: "plus") }.accessibilityLabel(L10n.text("Import Mac App"))
                 }
