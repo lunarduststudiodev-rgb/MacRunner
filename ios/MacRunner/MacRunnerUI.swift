@@ -1,0 +1,1369 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+// MARK: - Material 3 Expressive Palette (Light & Dark)
+
+struct M3Palette {
+    let scheme: ColorScheme
+    private var isDark: Bool { scheme == .dark }
+
+    var canvas: Color { isDark ? Color(hex: 0x121316) : Color(hex: 0xF8F9FA) }
+    var rail: Color { isDark ? Color(hex: 0x17191E) : Color(hex: 0xEFF3FA) }
+    var surface: Color { isDark ? Color(hex: 0x1E2025) : Color(hex: 0xFFFFFF) }
+    var surfaceHigh: Color { isDark ? Color(hex: 0x282B33) : Color(hex: 0xEEF2F8) }
+    var outline: Color { isDark ? Color(hex: 0x313540) : Color(hex: 0xDCE2EC) }
+
+    var primary: Color { isDark ? Color(hex: 0xA8C7FA) : Color(hex: 0x1A73E8) }
+    var onPrimary: Color { isDark ? Color(hex: 0x062E6F) : Color(hex: 0xFFFFFF) }
+    var primaryContainer: Color { isDark ? Color(hex: 0x1F3760) : Color(hex: 0xD3E3FD) }
+    var onPrimaryContainer: Color { isDark ? Color(hex: 0xD3E3FD) : Color(hex: 0x041E49) }
+
+    var textPrimary: Color { isDark ? Color(hex: 0xE6E8EE) : Color(hex: 0x1F1F1F) }
+    var textSecondary: Color { isDark ? Color(hex: 0x9AA0A6) : Color(hex: 0x5F6368) }
+
+    var successBg: Color { isDark ? Color(hex: 0x133A27) : Color(hex: 0xE6F4EA) }
+    var successFg: Color { isDark ? Color(hex: 0x81C995) : Color(hex: 0x137333) }
+    var warnBg: Color { isDark ? Color(hex: 0x3D2E14) : Color(hex: 0xFEF7E0) }
+    var warnFg: Color { isDark ? Color(hex: 0xFDD663) : Color(hex: 0xB06000) }
+    var dangerFg: Color { isDark ? Color(hex: 0xF28B82) : Color(hex: 0xD93025) }
+}
+
+private extension Color {
+    init(hex: UInt32) {
+        self.init(
+            .sRGB,
+            red: Double((hex >> 16) & 0xFF) / 255.0,
+            green: Double((hex >> 8) & 0xFF) / 255.0,
+            blue: Double(hex & 0xFF) / 255.0,
+            opacity: 1.0
+        )
+    }
+}
+
+// MARK: - Navigation Sections
+
+enum MacRunnerSection: String, CaseIterable, Identifiable {
+    case apps
+    case archives
+    case jit
+    case ram
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .apps: return "Apps"
+        case .archives: return "Archives"
+        case .jit: return "JIT"
+        case .ram: return "RAM"
+        case .settings: return "Settings"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .apps: return "square.grid.2x2"
+        case .archives: return "archivebox"
+        case .jit: return "bolt"
+        case .ram: return "memorychip"
+        case .settings: return "gearshape"
+        }
+    }
+
+    var activeIcon: String {
+        switch self {
+        case .apps: return "square.grid.2x2.fill"
+        case .archives: return "archivebox.fill"
+        case .jit: return "bolt.fill"
+        case .ram: return "memorychip.fill"
+        case .settings: return "gearshape.fill"
+        }
+    }
+}
+
+private enum AppFilterKind: String, CaseIterable, Identifiable {
+    case all = "All"
+    case gui = "GUI"
+    case cli = "CLI"
+    var id: String { rawValue }
+}
+
+// MARK: - Main Concept D Shell
+
+struct MacRunnerShellView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @ObservedObject private var store = MacAppsStore.shared
+    @ObservedObject private var jit = JITCoordinator.shared
+    @ObservedObject private var moreRam = MoreRamCoordinator.shared
+
+    @State private var section: MacRunnerSection = .apps
+    @State private var selectedAppID: String?
+    @State private var searchText = ""
+    @State private var filterKind: AppFilterKind = .all
+    @State private var picking = false
+    @State private var pendingTar: MacTarArchive?
+
+    private var p: M3Palette { M3Palette(scheme: colorScheme) }
+    private var isRegular: Bool { sizeClass == .regular }
+
+    private var filteredApps: [MacApp] {
+        store.apps.filter { app in
+            let matchesKind: Bool
+            switch filterKind {
+            case .all: matchesKind = true
+            case .gui: matchesKind = !app.canRun
+            case .cli: matchesKind = app.canRun
+            }
+            let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchesQuery = q.isEmpty
+                || app.name.localizedCaseInsensitiveContains(q)
+                || app.identifier.localizedCaseInsensitiveContains(q)
+            return matchesKind && matchesQuery
+        }
+    }
+
+    private var selectedApp: MacApp? {
+        if let id = selectedAppID, let match = store.apps.first(where: { $0.id == id }) {
+            return match
+        }
+        return filteredApps.first ?? store.apps.first
+    }
+
+    var body: some View {
+        Group {
+            if isRegular {
+                HStack(spacing: 0) {
+                    navigationRail
+                    Rectangle().fill(p.outline).frame(width: 1)
+                    mainContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    mainContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Rectangle().fill(p.outline).frame(height: 1)
+                    compactBottomBar
+                }
+            }
+        }
+        .background(p.canvas.ignoresSafeArea())
+        .fileImporter(
+            isPresented: $picking,
+            allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .gzip, .bz2, .data]
+                + ["tar", "tgz", "tbz2"].compactMap { UTType(filenameExtension: $0) }
+        ) { result in
+            if case let .success(url) = result {
+                store.bring(in: url)
+                section = .apps
+            }
+        }
+        .confirmationDialog(
+            L10n.format("Extract \"%@\"?", pendingTar?.name ?? ""),
+            isPresented: Binding(get: { pendingTar != nil }, set: { if !$0 { pendingTar = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button(L10n.text("Extract & Delete Archive")) {
+                if let tar = pendingTar { pendingTar = nil; store.extractTar(tar.url, deleteAfter: true) }
+            }
+            Button(L10n.text("Extract & Keep Archive")) {
+                if let tar = pendingTar { pendingTar = nil; store.extractTar(tar.url, deleteAfter: false) }
+            }
+            Button(L10n.text("Cancel"), role: .cancel) { pendingTar = nil }
+        } message: {
+            Text(L10n.text("Unpacks files, symlinks, and executable permissions right in place."))
+        }
+        .onAppear {
+            store.reload()
+        }
+        .onChange(of: store.apps) { apps in
+            if selectedAppID == nil || !apps.contains(where: { $0.id == selectedAppID }) {
+                selectedAppID = apps.first?.id
+            }
+        }
+    }
+
+    // MARK: - Left Material 3 Navigation Rail (iPad)
+
+    private var navigationRail: some View {
+        VStack(spacing: 14) {
+            Button { picking = true } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(p.onPrimary)
+                    .frame(width: 56, height: 56)
+                    .background(p.primary, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.text("Import Mac App"))
+            .padding(.top, 16)
+            .padding(.bottom, 8)
+
+            ForEach(MacRunnerSection.allCases) { item in
+                let active = section == item
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { section = item }
+                } label: {
+                    VStack(spacing: 5) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: active ? item.activeIcon : item.icon)
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(active ? p.onPrimaryContainer : p.textSecondary)
+                                .frame(width: 56, height: 32)
+                                .background(active ? p.primaryContainer : Color.clear, in: Capsule())
+
+                            if item == .archives && !store.archives.isEmpty {
+                                Text("\(store.archives.count)")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(p.onPrimary)
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(p.primary, in: Capsule())
+                                    .offset(x: 2, y: -3)
+                            } else if item == .jit {
+                                Circle()
+                                    .fill(JITBootstrap.ready ? p.successFg : p.warnFg)
+                                    .frame(width: 8, height: 8)
+                                    .offset(x: -6, y: 3)
+                            }
+                        }
+                        Text(item.title)
+                            .font(.system(size: 11, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? p.textPrimary : p.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
+
+            VStack(spacing: 4) {
+                Circle()
+                    .fill(JITBootstrap.ready ? p.successFg : p.warnFg)
+                    .frame(width: 9, height: 9)
+                Text(JITBootstrap.ready ? "JIT ON" : "NO JIT")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .foregroundStyle(p.textSecondary)
+            }
+            .padding(.bottom, 18)
+        }
+        .frame(width: 84)
+        .background(p.rail.ignoresSafeArea(edges: .vertical))
+    }
+
+    // MARK: - Compact Bottom Navigation Bar (iPhone)
+
+    private var compactBottomBar: some View {
+        HStack(spacing: 0) {
+            ForEach(MacRunnerSection.allCases) { item in
+                let active = section == item
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { section = item }
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: active ? item.activeIcon : item.icon)
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(active ? p.onPrimaryContainer : p.textSecondary)
+                            .frame(width: 52, height: 30)
+                            .background(active ? p.primaryContainer : Color.clear, in: Capsule())
+                        Text(item.title)
+                            .font(.system(size: 10, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? p.textPrimary : p.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .background(p.rail.ignoresSafeArea(edges: .bottom))
+    }
+
+    // MARK: - Main Content Router
+
+    @ViewBuilder
+    private var mainContent: some View {
+        switch section {
+        case .apps:
+            if isRegular {
+                regularAppsSplitView
+            } else {
+                compactAppsStack
+            }
+        case .archives:
+            M3ArchivesView(
+                p: p,
+                onImport: { picking = true },
+                onSelectTar: { pendingTar = $0 }
+            )
+        case .jit:
+            M3JITPanelView(p: p)
+        case .ram:
+            M3RAMPanelView(p: p)
+        case .settings:
+            M3SettingsPanelView(p: p)
+        }
+    }
+
+    // MARK: - iPad Split View (Concept D)
+
+    private var regularAppsSplitView: some View {
+        VStack(spacing: 0) {
+            // Top bar
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("MacRunner")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(p.textPrimary)
+                    Text("Library › macOS Apps")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+                }
+                Spacer()
+                Button { jit.showSetup = true } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(JITBootstrap.ready ? p.successFg : p.warnFg)
+                            .frame(width: 8, height: 8)
+                        Text(JITBootstrap.ready ? "JIT Active" : "Enable JIT")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(JITBootstrap.ready ? p.successFg : p.warnFg)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(JITBootstrap.ready ? p.successBg : p.warnBg, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(p.canvas)
+
+            Rectangle().fill(p.outline).frame(height: 1)
+
+            HStack(spacing: 0) {
+                // Center list column
+                appsListColumn(isSplit: true)
+                    .frame(width: 340)
+
+                Rectangle().fill(p.outline).frame(width: 1)
+
+                // Right inspector column
+                if let app = selectedApp {
+                    M3AppInspectorView(app: app, p: p, onDeleted: {
+                        selectedAppID = store.apps.first(where: { $0.id != app.id })?.id
+                    })
+                    .id(app.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    emptyInspectorView
+                }
+            }
+        }
+    }
+
+    // MARK: - iPhone NavigationStack
+
+    private var compactAppsStack: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("MacRunner")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundStyle(p.textPrimary)
+                        Text("macOS Apps")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.textSecondary)
+                    }
+                    Spacer()
+                    Button { picking = true } label: {
+                        Label("Import", systemImage: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(p.onPrimary)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(p.primary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                appsListColumn(isSplit: false)
+            }
+            .background(p.canvas)
+            .navigationDestination(for: MacApp.self) { app in
+                M3AppInspectorView(app: app, p: p, onDeleted: {})
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+    }
+
+    // MARK: - Apps List Column
+
+    private func appsListColumn(isSplit: Bool) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                // Pill search bar
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(p.textSecondary)
+                    TextField("Search macOS apps...", text: $searchText)
+                        .font(.system(size: 14))
+                        .foregroundStyle(p.textPrimary)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !searchText.isEmpty {
+                        Button { searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(p.textSecondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 11)
+                .background(p.surface, in: Capsule())
+                .overlay(Capsule().stroke(p.outline, lineWidth: 1))
+
+                // Filter chips
+                HStack(spacing: 8) {
+                    ForEach(AppFilterKind.allCases) { kind in
+                        let active = filterKind == kind
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) { filterKind = kind }
+                        } label: {
+                            Text(kind.rawValue)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(active ? p.onPrimaryContainer : p.textSecondary)
+                                .padding(.horizontal, 14).padding(.vertical, 7)
+                                .background(active ? p.primaryContainer : p.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(active ? Color.clear : p.outline, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+
+                if let busy = store.busy {
+                    m3Banner(icon: "arrow.down.circle.fill", text: busy, bg: p.primaryContainer, fg: p.onPrimaryContainer)
+                }
+                if let problem = store.problem {
+                    m3Banner(icon: "exclamationmark.triangle.fill", text: problem, bg: p.warnBg, fg: p.warnFg)
+                }
+
+                if filteredApps.isEmpty && store.busy == nil {
+                    VStack(spacing: 12) {
+                        Image(systemName: "macwindow.badge.plus")
+                            .font(.system(size: 32))
+                            .foregroundStyle(p.primary)
+                        Text(store.apps.isEmpty ? "No Imported Apps" : "No Matching Apps")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(p.textPrimary)
+                        Text("Import a .dmg, .app, .tar.gz, .tar.bz2, or ARM64 binary from Files.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(p.textSecondary)
+                            .multilineTextAlignment(.center)
+                        Button { picking = true } label: {
+                            Label("Import App", systemImage: "plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(p.onPrimary)
+                                .padding(.horizontal, 18).padding(.vertical, 10)
+                                .background(p.primary, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(24)
+                    .background(p.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(p.outline, lineWidth: 1))
+                }
+
+                ForEach(filteredApps) { app in
+                    let isSelected = isSplit && selectedApp?.id == app.id
+                    if isSplit {
+                        Button {
+                            selectedAppID = app.id
+                        } label: {
+                            appCard(app: app, selected: isSelected)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        NavigationLink(value: app) {
+                            appCard(app: app, selected: false)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(p.canvas)
+    }
+
+    private func appCard(app: MacApp, selected: Bool) -> some View {
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(selected ? p.primary.opacity(0.22) : p.surfaceHigh)
+                    .frame(width: 44, height: 44)
+                Image(systemName: app.kindSymbol)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(selected ? p.onPrimaryContainer : p.primary)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(app.name)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(selected ? p.onPrimaryContainer : p.textPrimary)
+                    .lineLimit(1)
+                Text(app.identifier.isEmpty ? (app.canRun ? "CLI Executable" : "macOS App") : app.identifier)
+                    .font(.system(size: 12))
+                    .foregroundStyle(selected ? p.onPrimaryContainer.opacity(0.8) : p.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Text(app.canRun ? "CLI" : (app.arm64 ? "ARM64" : "x86_64"))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(selected ? p.onPrimaryContainer : p.textSecondary)
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(selected ? p.primary.opacity(0.18) : p.surfaceHigh, in: Capsule())
+        }
+        .padding(14)
+        .background(selected ? p.primaryContainer : p.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(selected ? p.primary : p.outline, lineWidth: selected ? 1.5 : 1)
+        )
+    }
+
+    private var emptyInspectorView: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "macwindow")
+                .font(.system(size: 44))
+                .foregroundStyle(p.textSecondary.opacity(0.6))
+            Text("Select a Mac App")
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(p.textPrimary)
+            Text("Choose an app from the library or tap + to import a .dmg, .app, or .tar.gz archive.")
+                .font(.system(size: 14))
+                .foregroundStyle(p.textSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 320)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(p.canvas)
+    }
+
+    private func m3Banner(icon: String, text: String, bg: Color, fg: Color) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).foregroundStyle(fg)
+            Text(text)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(fg)
+                .multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(bg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+}
+
+// MARK: - Concept D App Inspector & Launcher
+
+private struct M3AppInspectorView: View {
+    let app: MacApp
+    let p: M3Palette
+    let onDeleted: () -> Void
+
+    @ObservedObject private var store = MacAppsStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var running = false
+    @State private var output = ""
+    @State private var resultText: String?
+    @State private var confirmDelete = false
+    @State private var showScreen = false
+
+    @AppStorage("henge.tl.poolMB") private var poolMB = 4096
+    @AppStorage("henge.tl.cpuCores") private var cpuCores = 4
+    @AppStorage("henge.tl.gpuCores") private var gpuCores = 6
+    @AppStorage("henge.tl.resAuto") private var resAuto = true
+    @AppStorage("henge.tl.resW") private var resW = 0
+    @AppStorage("henge.tl.resH") private var resH = 0
+    @AppStorage("henge.tl.resRetina") private var resRetina = false
+    @State private var isolatedHome = true
+    @State private var spoofXboxController = true
+    @State private var customArgs = ""
+    @State private var customEnv = ""
+    @State private var profileLoaded = false
+
+    private var profileKeyPrefix: String {
+        let raw = app.identifier.isEmpty ? app.name : app.identifier
+        let safe = raw.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
+        return "henge.tl.profile.\(safe)."
+    }
+
+    private func loadAppProfile() {
+        guard !profileLoaded else { return }
+        profileLoaded = true
+        let d = UserDefaults.standard
+        let k = profileKeyPrefix
+        if d.object(forKey: k + "poolMB") != nil { poolMB = d.integer(forKey: k + "poolMB") }
+        if d.object(forKey: k + "cpuCores") != nil { cpuCores = d.integer(forKey: k + "cpuCores") }
+        if d.object(forKey: k + "gpuCores") != nil { gpuCores = d.integer(forKey: k + "gpuCores") }
+        if d.object(forKey: k + "resAuto") != nil { resAuto = d.bool(forKey: k + "resAuto") }
+        if d.object(forKey: k + "resW") != nil { resW = d.integer(forKey: k + "resW") }
+        if d.object(forKey: k + "resH") != nil { resH = d.integer(forKey: k + "resH") }
+        if d.object(forKey: k + "resRetina") != nil { resRetina = d.bool(forKey: k + "resRetina") }
+        isolatedHome = d.object(forKey: k + "isolatedHome") == nil ? true : d.bool(forKey: k + "isolatedHome")
+        spoofXboxController = d.object(forKey: k + "spoofXboxController") == nil ? true : d.bool(forKey: k + "spoofXboxController")
+        customArgs = d.string(forKey: k + "customArgs") ?? ""
+        customEnv = d.string(forKey: k + "customEnv") ?? ""
+    }
+
+    private func saveAppProfile() {
+        let d = UserDefaults.standard
+        let k = profileKeyPrefix
+        d.set(poolMB, forKey: k + "poolMB")
+        d.set(cpuCores, forKey: k + "cpuCores")
+        d.set(gpuCores, forKey: k + "gpuCores")
+        d.set(resAuto, forKey: k + "resAuto")
+        d.set(resW, forKey: k + "resW")
+        d.set(resH, forKey: k + "resH")
+        d.set(resRetina, forKey: k + "resRetina")
+        d.set(isolatedHome, forKey: k + "isolatedHome")
+        d.set(spoofXboxController, forKey: k + "spoofXboxController")
+        d.set(customArgs, forKey: k + "customArgs")
+        d.set(customEnv, forKey: k + "customEnv")
+    }
+
+    private var isolatedHomeDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let raw = app.identifier.isEmpty ? app.name : app.identifier
+        let safe = raw.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
+        return docs.appendingPathComponent("Mac Apps Data", isDirectory: true).appendingPathComponent(safe, isDirectory: true)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    // Hero header
+                    HStack(spacing: 16) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(p.primaryContainer)
+                                .frame(width: 64, height: 64)
+                            Image(systemName: app.kindSymbol)
+                                .font(.system(size: 28, weight: .semibold))
+                                .foregroundStyle(p.onPrimaryContainer)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(app.name)
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundStyle(p.textPrimary)
+                            Text([app.identifier.isEmpty ? nil : app.identifier, app.arm64 ? "Apple Silicon" : "Intel", app.minMacOS.isEmpty ? nil : "macOS \(app.minMacOS)+"].compactMap { $0 }.joined(separator: " • "))
+                                .font(.system(size: 13))
+                                .foregroundStyle(p.textSecondary)
+                            HStack(spacing: 8) {
+                                statusChip(
+                                    text: app.canRun ? "CLI Ready" : (app.canOpenWindowed ? "GUI AppKit" : "Experimental"),
+                                    bg: app.canRun || app.canOpenWindowed ? p.successBg : p.warnBg,
+                                    fg: app.canRun || app.canOpenWindowed ? p.successFg : p.warnFg
+                                )
+                                if !Entitlements.increasedMemory {
+                                    statusChip(text: "Standard RAM", bg: p.warnBg, fg: p.warnFg)
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            confirmDelete = true
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(p.dangerFg)
+                                .frame(width: 40, height: 40)
+                                .background(p.surface, in: Circle())
+                                .overlay(Circle().stroke(p.outline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if app.canOpenWindowed {
+                        launchProfileCard
+                        advancedCard
+                    }
+
+                    if app.canRun {
+                        cliOutputCard
+                    }
+                }
+                .padding(20)
+            }
+
+            // Pinned bottom launch bar
+            if app.canOpenWindowed || app.canRun {
+                VStack(spacing: 0) {
+                    Rectangle().fill(p.outline).frame(height: 1)
+                    HStack(spacing: 12) {
+                        Button {
+                            if app.canOpenWindowed {
+                                launchWindowed()
+                            } else {
+                                runCLI()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: running ? "hourglass" : "play.fill")
+                                Text(running ? "Running…" : "Launch \(app.name)")
+                                    .font(.system(size: 16, weight: .semibold))
+                            }
+                            .foregroundStyle(p.onPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(p.primary, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(running || henge_tl_ran_program() != 0)
+                        .opacity((running || henge_tl_ran_program() != 0) ? 0.5 : 1.0)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 14)
+                    .background(p.canvas)
+                }
+            }
+        }
+        .background(p.canvas)
+        .onAppear { loadAppProfile() }
+        .onDisappear { saveAppProfile() }
+        .fullScreenCover(isPresented: $showScreen) { MacAppScreen(app: app) }
+        .confirmationDialog(L10n.format("Delete \"%@\"?", app.name), isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button(L10n.text("Delete"), role: .destructive) {
+                store.delete(app)
+                onDeleted()
+                dismiss()
+            }
+        }
+    }
+
+    private var launchProfileCard: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Launch Profile")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(p.textPrimary)
+
+            // Memory slider + quick chips
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Memory")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(p.textSecondary)
+                    Spacer()
+                    let clamped = min(max(Device.memoryChoicesMB.lowerBound, poolMB), Device.memoryChoicesMB.upperBound)
+                    Text(GuestRAMBudget.text(clamped))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(p.onPrimaryContainer)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(p.primaryContainer, in: Capsule())
+                }
+                Slider(
+                    value: Binding(
+                        get: { Double(min(max(Device.memoryChoicesMB.lowerBound, poolMB), Device.memoryChoicesMB.upperBound)) },
+                        set: { poolMB = Int(($0 / 256.0).rounded()) * 256 }
+                    ),
+                    in: Double(Device.memoryChoicesMB.lowerBound)...Double(Device.memoryChoicesMB.upperBound),
+                    step: 256
+                )
+                .tint(p.primary)
+
+                HStack(spacing: 8) {
+                    ForEach(Device.quickRAMChoicesGB, id: \.self) { gb in
+                        let selected = abs(poolMB - gb * 1024) < 256
+                        Button("\(gb) GB") { poolMB = gb * 1024 }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(selected ? p.onPrimaryContainer : p.textSecondary)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(selected ? p.primaryContainer : p.surfaceHigh, in: Capsule())
+                            .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+            }
+
+            Divider().overlay(p.outline)
+
+            // CPU Cores segmented
+            VStack(alignment: .leading, spacing: 8) {
+                Text("CPU Cores")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(p.textSecondary)
+                HStack(spacing: 0) {
+                    ForEach([0, 4, 6, 8], id: \.self) { cores in
+                        let selected = cpuCores == cores
+                        Button {
+                            cpuCores = cores
+                        } label: {
+                            Text(cores == 0 ? "Auto" : "\(cores) Cores")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(selected ? p.onPrimaryContainer : p.textSecondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 9)
+                                .background(selected ? p.primaryContainer : Color.clear)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .background(p.surfaceHigh, in: Capsule())
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(p.outline, lineWidth: 1))
+            }
+
+            Divider().overlay(p.outline)
+
+            Toggle(isOn: $resRetina) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Retina 2× Rendering")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                    Text("Sharper HiDPI scaling for GUI apps")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textSecondary)
+                }
+            }
+            .tint(p.primary)
+
+            Toggle(isOn: $isolatedHome) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Isolated Home Directory")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                    Text("Keep this app's data & preferences sandboxed")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textSecondary)
+                }
+            }
+            .tint(p.primary)
+
+            Toggle(isOn: $spoofXboxController) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Spoof Gamepad as Xbox One")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(p.textPrimary)
+                    Text("Improves third-party controller compatibility")
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.textSecondary)
+                }
+            }
+            .tint(p.primary)
+        }
+        .padding(20)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+    }
+
+    private var advancedCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Arguments & Environment")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(p.textPrimary)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Custom Launch Arguments")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(p.textSecondary)
+                TextField("--windowed --verbose", text: $customArgs)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(p.textPrimary)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(12)
+                    .background(p.surfaceHigh, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Environment Variables (KEY=VALUE per line)")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(p.textSecondary)
+                TextField("RUST_BACKTRACE=1", text: $customEnv, axis: .vertical)
+                    .lineLimit(2...5)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(p.textPrimary)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(12)
+                    .background(p.surfaceHigh, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+        }
+        .padding(20)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+    }
+
+    private var cliOutputCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Console Output")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(p.textPrimary)
+            if let resultText {
+                Text(resultText)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.primary)
+            }
+            Text(output.isEmpty ? "Tap Launch below to run this command-line executable." : output)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(p.textSecondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(14)
+                .background(p.surfaceHigh, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .textSelection(.enabled)
+        }
+        .padding(20)
+        .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+    }
+
+    private func statusChip(text: String, bg: Color, fg: Color) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(bg, in: Capsule())
+    }
+
+    private func launchWindowed() {
+        saveAppProfile()
+        let clampedMB = min(max(Device.memoryChoicesMB.lowerBound, poolMB), Device.memoryChoicesMB.upperBound)
+        setenv("TL_MEM_MB", String(clampedMB), 1)
+        setenv("TL_MEM_GB", String(max(1, clampedMB / 1024)), 1)
+        setenv("TL_CYBERPUNK_POOL_MB", String(clampedMB), 1)
+        setenv("TL_CYBERPUNK_POOL_GB", String(max(4, min(16, (clampedMB / 4096) * 4))), 1)
+        if cpuCores > 0 { setenv("TL_CPU_CORES", String(cpuCores), 1) } else { unsetenv("TL_CPU_CORES") }
+        if gpuCores > 0 { setenv("TL_GPU_CORES", String(gpuCores), 1) } else { unsetenv("TL_GPU_CORES") }
+        setenv("HENGE_TL_GC_SPOOF", spoofXboxController ? "1" : "0", 1)
+        if isolatedHome {
+            let homeURL = isolatedHomeDirectory
+            try? FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+            setenv("HENGE_TL_HOME", homeURL.path, 1)
+        } else {
+            unsetenv("HENGE_TL_HOME")
+        }
+        let trimmedArgs = customArgs.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedArgs.isEmpty { setenv("HENGE_TL_EXTRA_ARGS", trimmedArgs, 1) } else { unsetenv("HENGE_TL_EXTRA_ARGS") }
+        for rawLine in customEnv.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty { setenv(key, val, 1) }
+        }
+        showScreen = true
+    }
+
+    private func runCLI() {
+        running = true
+        resultText = nil
+        output = ""
+        let exe = app.executable, out = MacAppsStore.output(for: app)
+        Task.detached(priority: .userInitiated) {
+            var err = [CChar](repeating: 0, count: 512)
+            let rc = henge_tl_run(exe, out.path, &err, err.count)
+            let text = (try? String(contentsOf: out, encoding: .utf8)) ?? ""
+            let why = String(cString: err)
+            await MainActor.run {
+                output = String(text.suffix(20000))
+                resultText = rc == -1 && !why.isEmpty ? "Unable to run: \(why)" : "Exited (code \(rc))."
+                running = false
+            }
+        }
+    }
+}
+
+// MARK: - Archives Panel
+
+private struct M3ArchivesView: View {
+    let p: M3Palette
+    let onImport: () -> Void
+    let onSelectTar: (MacTarArchive) -> Void
+    @ObservedObject private var store = MacAppsStore.shared
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Archives")
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(p.textPrimary)
+                        Text(".tar, .tar.gz, .tgz, .tar.bz2")
+                            .font(.system(size: 13))
+                            .foregroundStyle(p.textSecondary)
+                    }
+                    Spacer()
+                    Button(action: onImport) {
+                        Label("Import Archive", systemImage: "plus")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(p.onPrimary)
+                            .padding(.horizontal, 16).padding(.vertical, 9)
+                            .background(p.primary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if store.archives.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "archivebox")
+                            .font(.system(size: 36))
+                            .foregroundStyle(p.primary)
+                        Text("No Archives Found")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(p.textPrimary)
+                        Text("Import a .tar, .tar.gz, or .tar.bz2 archive to unpack macOS apps with symlinks and permissions preserved.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(p.textSecondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(32)
+                    .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+                } else {
+                    ForEach(store.archives) { tar in
+                        Button { onSelectTar(tar) } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "doc.zipper")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(p.primary)
+                                    .frame(width: 44, height: 44)
+                                    .background(p.primaryContainer, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(tar.name)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(p.textPrimary)
+                                    Text("Tap to extract • \(tar.sizeText)")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.textSecondary)
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.down.doc")
+                                    .foregroundStyle(p.textSecondary)
+                            }
+                            .padding(16)
+                            .background(p.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(p.outline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .background(p.canvas)
+    }
+}
+
+// MARK: - JIT Panel
+
+private struct M3JITPanelView: View {
+    let p: M3Palette
+    @ObservedObject private var jit = JITCoordinator.shared
+    @AppStorage(JITCoordinator.autoEnableKey) private var jitAtLaunch = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("JIT Acceleration")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(p.textPrimary)
+
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Status")
+                                .font(.system(size: 13))
+                                .foregroundStyle(p.textSecondary)
+                            Text(JITBootstrap.ready ? "JIT Enabled & Ready" : "Not Enabled")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(JITBootstrap.ready ? p.successFg : p.warnFg)
+                        }
+                        Spacer()
+                        Circle()
+                            .fill(JITBootstrap.ready ? p.successFg : p.warnFg)
+                            .frame(width: 12, height: 12)
+                    }
+
+                    Toggle(isOn: $jitAtLaunch) {
+                        Text("Enable JIT automatically at launch")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(p.textPrimary)
+                    }
+                    .tint(p.primary)
+
+                    HStack {
+                        Text("JIT Method")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(p.textPrimary)
+                        Spacer()
+                        Picker("JIT Method", selection: $jit.method) {
+                            ForEach(JITMethod.allCases) { method in
+                                Text(method.title).tag(method)
+                            }
+                        }
+                        .tint(p.primary)
+                    }
+
+                    Button {
+                        jit.showSetup = true
+                    } label: {
+                        Label(JITBootstrap.ready ? "JIT Setup & Pairing" : "Enable JIT Now", systemImage: "bolt.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(p.onPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(p.primary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(20)
+                .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+            }
+            .padding(20)
+        }
+        .background(p.canvas)
+    }
+}
+
+// MARK: - RAM Panel
+
+private struct M3RAMPanelView: View {
+    let p: M3Palette
+    @ObservedObject private var moreRam = MoreRamCoordinator.shared
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Memory & More RAM")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(p.textPrimary)
+
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("App Memory Limit")
+                                .font(.system(size: 13))
+                                .foregroundStyle(p.textSecondary)
+                            Text("\(Entitlements.memoryLimitAtLaunch >> 20) MB")
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundStyle(p.textPrimary)
+                        }
+                        Spacer()
+                        Text(Entitlements.increasedMemory ? "Unlocked" : "Standard")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Entitlements.increasedMemory ? p.successFg : p.warnFg)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(Entitlements.increasedMemory ? p.successBg : p.warnBg, in: Capsule())
+                    }
+
+                    LabeledContent("Device Physical RAM", value: "\(Device.physicalMemoryGB) GB")
+                        .font(.system(size: 15))
+                        .foregroundStyle(p.textPrimary)
+
+                    Button {
+                        moreRam.showSheet = true
+                    } label: {
+                        Label(
+                            Entitlements.increasedMemory ? "Manage Memory Entitlement" : "Unlock Max Memory (More RAM)",
+                            systemImage: "memorychip"
+                        )
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(p.onPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .background(p.primary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(20)
+                .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+            }
+            .padding(20)
+        }
+        .background(p.canvas)
+    }
+}
+
+// MARK: - Settings Panel (Light/Dark Mode + Share/Copy Log + Attribution)
+
+private struct M3SettingsPanelView: View {
+    let p: M3Palette
+    @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
+    @State private var shareItem: M3ShareLogItem?
+    @State private var copiedLog = false
+    @State private var shareErrorMessage: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Settings")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(p.textPrimary)
+
+                // Appearance card
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Appearance")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+
+                    HStack(spacing: 0) {
+                        ForEach(DeskAppearance.allCases) { item in
+                            let selected = appearance == item
+                            Button {
+                                appearance = item
+                            } label: {
+                                Text(item.title)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(selected ? p.onPrimaryContainer : p.textSecondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(selected ? p.primaryContainer : Color.clear)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .background(p.surfaceHigh, in: Capsule())
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(p.outline, lineWidth: 1))
+                }
+                .padding(20)
+                .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+
+                // Diagnostics card
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Diagnostics")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                    Text("Export or copy a snapshot of the runtime log for debugging macOS app compatibility.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(p.textSecondary)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            shareLog()
+                        } label: {
+                            Label("Share Log", systemImage: "square.and.arrow.up")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(p.onPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(p.primary, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            copyLog()
+                        } label: {
+                            Label(copiedLog ? "Copied!" : "Copy Log", systemImage: copiedLog ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(p.onPrimaryContainer)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(p.primaryContainer, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(20)
+                .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+
+                // About & Attribution card
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("About MacRunner")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                    LabeledContent("Version", value: appVersion)
+                        .font(.system(size: 14))
+                        .foregroundStyle(p.textPrimary)
+                    LabeledContent("License", value: "GPL-3.0-or-later")
+                        .font(.system(size: 14))
+                        .foregroundStyle(p.textPrimary)
+                    Divider().overlay(p.outline)
+                    Text("Standalone macOS arm64 app runner derived from iDream (Jacob Salih) and Henge (Leviidev).")
+                        .font(.system(size: 13))
+                        .foregroundStyle(p.textSecondary)
+                }
+                .padding(20)
+                .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+            }
+            .padding(20)
+        }
+        .background(p.canvas)
+        .sheet(item: $shareItem) { item in
+            M3ActivityShareSheet(items: [item.url])
+                .ignoresSafeArea()
+        }
+        .alert("Unable to Share Log", isPresented: Binding(
+            get: { shareErrorMessage != nil },
+            set: { if !$0 { shareErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { shareErrorMessage = nil }
+        } message: {
+            Text(shareErrorMessage ?? "")
+        }
+    }
+
+    private var appVersion: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        return "\(short) (\(build))"
+    }
+
+    private func shareLog() {
+        do {
+            let snapshotURL = try HengeLog.prepareShareSnapshot()
+            shareItem = M3ShareLogItem(url: snapshotURL)
+        } catch {
+            shareErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func copyLog() {
+        do {
+            let snapshotURL = try HengeLog.prepareShareSnapshot()
+            let text = try String(contentsOf: snapshotURL, encoding: .utf8)
+            UIPasteboard.general.string = text
+            copiedLog = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedLog = false }
+        } catch {
+            shareErrorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct M3ShareLogItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct M3ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
