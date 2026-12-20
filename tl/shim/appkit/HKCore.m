@@ -321,7 +321,7 @@ NSArray *hk_hosted_uiviews(void) {
         /* Real UIKit view (e.g. WKWebView / Tauri WryWebView): never corrupt its ivars or
          * detach its CALayer from its UIView; register it so MacScreen mounts it live. */
         hk_register_hosted_uiview(view);
-        [_window hk_changed];
+        if ([_window respondsToSelector:@selector(hk_changed)]) [(id)_window performSelector:@selector(hk_changed)];
     }
     [self didAddSubview:view];
     [view viewDidMoveToSuperview];
