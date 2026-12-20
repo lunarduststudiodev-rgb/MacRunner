@@ -263,6 +263,35 @@ struct MacAppsView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
+                    HStack(spacing: 10) {
+                        Button { jit.showSetup = true } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(JITBootstrap.ready ? Color.green : Color.orange)
+                                    .frame(width: 8, height: 8)
+                                Text(JITBootstrap.ready ? L10n.text("JIT Ready") : L10n.text("Enable JIT"))
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(Desk.text)
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 8)
+                            .background(Desk.card, in: Capsule())
+                            .overlay(Capsule().stroke(Desk.hairline, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Button { picking = true } label: {
+                            Label(L10n.text("Import"), systemImage: "plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14).padding(.vertical, 8)
+                                .background(Desk.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.bottom, 12)
+
                     Text(L10n.text("Run ARM64 macOS apps and command-line tools directly on iOS and iPadOS."))
                         .font(.system(size: 14)).foregroundStyle(Desk.dim)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -314,22 +343,6 @@ struct MacAppsView: View {
             .background(Desk.page)
             .navigationTitle("MacRunner")
             .navigationDestination(for: MacApp.self) { MacAppRunView(app: $0) }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button { jit.showSetup = true } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(JITBootstrap.ready ? Color.green : Color.orange)
-                                .frame(width: 8, height: 8)
-                            Text(JITBootstrap.ready ? "JIT" : "Enable JIT")
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                    }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button { picking = true } label: { Image(systemName: "plus") }.accessibilityLabel(L10n.text("Import Mac App"))
-                }
-            }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .gzip, .bz2, .data] + ["tar", "tgz", "tbz2"].compactMap { UTType(filenameExtension: $0) }) { result in
                 if case let .success(url) = result { store.bring(in: url) }
             }
