@@ -64,7 +64,11 @@ struct MacRunnerApp: App {
             }
             .onOpenURL { url in
                 HengeLog.log("app", "opened with \(url.absoluteString)")
-                MacRunnerLaunchRouter.shared.handleURL(url)
+                if url.isFileURL {
+                    MacAppsStore.shared.bring(in: url)
+                } else {
+                    MacRunnerLaunchRouter.shared.handleURL(url)
+                }
             }
         }
     }

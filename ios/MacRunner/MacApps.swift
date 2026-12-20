@@ -67,6 +67,96 @@ struct MacApp: Identifiable, Hashable {
     }
 }
 
+struct MacAppCompat {
+    let score: Int32
+    let hasArm64: Bool
+    let hasArm64e: Bool
+    let hasX86_64: Bool
+    let totalDylibs: Int32
+    let bundledDylibs: Int32
+    let iosNativeDylibs: Int32
+    let shimmedDylibs: Int32
+    let missingDylibs: Int32
+    let usesAppKit: Bool
+    let usesMetal: Bool
+    let usesOpenGL: Bool
+    let usesCoreAudio: Bool
+    let usesSwift: Bool
+    let missingList: String
+    let summary: String
+
+    var badgeTitle: String {
+        switch score {
+        case 3: return "Native Ready"
+        case 2: return "Shimmed Ready"
+        case 1: return "Experimental"
+        default: return "Intel Only"
+        }
+    }
+
+    var badgeColor: Color {
+        switch score {
+        case 3: return Desk.good
+        case 2: return Desk.accent
+        case 1: return Desk.warn
+        default: return .red
+        }
+    }
+
+    var capabilityTags: [String] {
+        var tags: [String] = []
+        if hasArm64 { tags.append("arm64") }
+        if hasArm64e && !hasArm64 { tags.append("arm64e (PAC-stripped)") }
+        if hasX86_64 { tags.append("x86_64") }
+        if usesAppKit { tags.append("AppKit") }
+        if usesMetal { tags.append("Metal") }
+        if usesOpenGL { tags.append("OpenGL") }
+        if usesCoreAudio { tags.append("CoreAudio") }
+        if usesSwift { tags.append("Swift") }
+        return tags
+    }
+
+    func diagnosticText(for app: MacApp) -> String {
+        var lines: [String] = [
+            "MacRunner Compatibility Report",
+            "App: \(app.name) (\(app.identifier.isEmpty ? "CLI" : app.identifier))",
+            "Status: \(badgeTitle) — \(summary)",
+            "Libraries: \(totalDylibs) total (\(iosNativeDylibs) iOS native, \(shimmedDylibs) shimmed, \(bundledDylibs) bundled, \(missingDylibs) missing)",
+            "Capabilities: \(capabilityTags.joined(separator: ", "))",
+        ]
+        if !missingList.isEmpty {
+            lines.append("Missing macOS libraries: \(missingList)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func inspect(url: URL) -> MacAppCompat? {
+        var rep = HengeTlCompatReport()
+        var err = [CChar](repeating: 0, count: 256)
+        guard henge_tl_inspect_compat(url.path, &rep, &err, err.count) == 0 else { return nil }
+        let missing = withUnsafeBytes(of: rep.missing_list) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        let summary = withUnsafeBytes(of: rep.summary) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        return MacAppCompat(
+            score: rep.score,
+            hasArm64: rep.has_arm64 != 0,
+            hasArm64e: rep.has_arm64e != 0,
+            hasX86_64: rep.has_x86_64 != 0,
+            totalDylibs: rep.total_dylibs,
+            bundledDylibs: rep.bundled_dylibs,
+            iosNativeDylibs: rep.ios_native_dylibs,
+            shimmedDylibs: rep.shimmed_dylibs,
+            missingDylibs: rep.missing_dylibs,
+            usesAppKit: rep.uses_appkit != 0,
+            usesMetal: rep.uses_metal != 0,
+            usesOpenGL: rep.uses_opengl != 0,
+            usesCoreAudio: rep.uses_coreaudio != 0,
+            usesSwift: rep.uses_swift != 0,
+            missingList: missing,
+            summary: summary
+        )
+    }
+}
+
 struct MacTarArchive: Identifiable, Hashable {
     let url: URL
     let size: Int64
@@ -95,6 +185,8 @@ final class MacAppsStore: ObservableObject {
             || lower.hasSuffix(".tgz")
             || lower.hasSuffix(".tar.bz2")
             || lower.hasSuffix(".tbz2")
+            || lower.hasSuffix(".tar.xz")
+            || lower.hasSuffix(".txz")
     }
 
     func reload() {
@@ -212,6 +304,11 @@ final class MacAppsStore: ObservableObject {
                 let copied = henge_tl_import_dmg(url.path, folder.path, &err, err.count)
                 if copied <= 0 { trouble = String(cString: err) }
                 HengeLog.log("macapps", "\(url.lastPathComponent): \(copied) items copied\(copied <= 0 ? " (\(String(cString: err)))" : "")")
+            } else if url.pathExtension.lowercased() == "pkg" {
+                var err = [CChar](repeating: 0, count: 512)
+                let extracted = henge_tl_import_pkg(url.path, folder.path, &err, err.count)
+                if extracted <= 0 { trouble = String(cString: err) }
+                HengeLog.log("macapps", "pkg \(url.lastPathComponent): \(extracted) entries extracted\(extracted <= 0 ? " (\(String(cString: err)))" : "")")
             } else {
                 let to = folder.appendingPathComponent(url.lastPathComponent)
                 try? FileManager.default.removeItem(at: to)
@@ -436,6 +533,8 @@ struct MacAppRunView: View {
     @State private var customArgs = ""
     @State private var customEnv = ""
     @State private var profileLoaded = false
+    @State private var compat: MacAppCompat?
+    @State private var copiedCompat = false
 
     private var profileKeyPrefix: String {
         let raw = app.identifier.isEmpty ? app.name : app.identifier
@@ -511,10 +610,81 @@ struct MacAppRunView: View {
                 }
                 .font(.system(size: 15)).padding(17).deskCard()
 
+                DeskHeading(L10n.text("Compatibility Inspector"))
+                VStack(alignment: .leading, spacing: 10) {
+                    if let c = compat {
+                        HStack {
+                            Text(c.badgeTitle)
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10).padding(.vertical, 4)
+                                .background(c.badgeColor, in: Capsule())
+                            Spacer()
+                            Button(copiedCompat ? L10n.text("Copied") : L10n.text("Copy Report")) {
+                                UIPasteboard.general.string = c.diagnosticText(for: app)
+                                copiedCompat = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedCompat = false }
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Desk.accent)
+                        }
+                        Text(c.summary).font(.system(size: 13)).foregroundStyle(Desk.dim)
+                        if !c.capabilityTags.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(c.capabilityTags, id: \.self) { tag in
+                                        Text(tag)
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .padding(.horizontal, 8).padding(.vertical, 3)
+                                            .background(Desk.accent.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(Desk.text)
+                                    }
+                                }
+                            }
+                        }
+                        HStack(spacing: 12) {
+                            Text("iOS: \(c.iosNativeDylibs)").font(.system(size: 12)).foregroundStyle(Desk.good)
+                            Text("Shimmed: \(c.shimmedDylibs)").font(.system(size: 12)).foregroundStyle(Desk.accent)
+                            Text("Bundled: \(c.bundledDylibs)").font(.system(size: 12)).foregroundStyle(Desk.dim)
+                            if c.missingDylibs > 0 {
+                                Text("Missing: \(c.missingDylibs)").font(.system(size: 12, weight: .semibold)).foregroundStyle(Desk.warn)
+                            }
+                        }
+                        if !c.missingList.isEmpty {
+                            Text("Missing: \(c.missingList)")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(Desk.warn)
+                                .textSelection(.enabled)
+                        }
+                    } else {
+                        Text(L10n.text("Inspecting Mach-O imports…"))
+                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(17).deskCard()
+                .task(id: app.url) {
+                    let url = app.url
+                    let inspected = await Task.detached(priority: .utility) {
+                        MacAppCompat.inspect(url: url)
+                    }.value
+                    await MainActor.run { self.compat = inspected }
+                }
+
                 if app.canRun {
-                    Button(running ? L10n.text("Running…") : L10n.text("Run")) { run() }
-                        .buttonStyle(DeskButtonStyle()).disabled(running || (result == nil && henge_tl_ran_program() != 0)).padding(.top, 16)
-                    Text(L10n.text("Only one standalone program can run per iDream launch. Force-quit and reopen iDream before running another program or booting a virtual Mac."))
+                    HStack(spacing: 10) {
+                        Button(running ? L10n.text("Running…") : L10n.text("Run")) { run() }
+                            .buttonStyle(DeskButtonStyle()).disabled(running)
+                        Button(L10n.text("Reset Slots")) {
+                            henge_tl_reset_cli_slots()
+                        }
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(.horizontal, 14).padding(.vertical, 12)
+                        .background(Desk.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(Desk.accent)
+                        .disabled(running)
+                    }
+                    .padding(.top, 16)
+                    Text(L10n.text("CLI tools can run multiple times per session with automatic JIT slot recycling."))
                         .font(.system(size: 13)).foregroundStyle(Desk.dim).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 8)
                     if result != nil || !output.isEmpty {
                         DeskHeading(L10n.text("Output"))

@@ -650,12 +650,68 @@ static NSString *const kUTF8Text = @"public.utf8-plain-text";
 @implementation NSPasteboard {
     NSString *_name;
     NSInteger _changeCount;
+    NSInteger _lastUIChangeCount;
     NSMutableArray<NSPasteboardItem *> *_items;
     NSMutableDictionary<NSString *, id> *_owners;
 }
 
 static NSMutableDictionary<NSString *, NSPasteboard *> *g_boards;
 static os_unfair_lock g_boards_lock = OS_UNFAIR_LOCK_INIT;
+
+#if TARGET_OS_IPHONE
+static id hk_ui_general_pasteboard(void) {
+    Class cls = NSClassFromString(@"UIPasteboard");
+    if (!cls) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("generalPasteboard"));
+}
+
+- (BOOL)hk_isGeneral {
+    return [_name isEqualToString:@"Apple CFPasteboard general"] || [_name isEqualToString:@"NSGeneralPboard"];
+}
+
+- (void)hk_pullFromUIPasteboard {
+    if (![self hk_isGeneral]) return;
+    id pb = hk_ui_general_pasteboard();
+    if (!pb) return;
+    NSInteger uiCC = ((NSInteger (*)(id, SEL))objc_msgSend)(pb, sel_registerName("changeCount"));
+    if (uiCC == _lastUIChangeCount) return;
+    _lastUIChangeCount = uiCC;
+    NSString *str = ((id (*)(id, SEL))objc_msgSend)(pb, sel_registerName("string"));
+    NSData *png = ((id (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("dataForPasteboardType:"), @"public.png");
+    if (!str && !png) return;
+    for (NSPasteboardItem *i in _items) [i hk_setBoard:nil];
+    [_items removeAllObjects];
+    [_owners removeAllObjects];
+    NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+    [item hk_setBoard:self];
+    if (str) [item setString:str forType:@"public.utf8-plain-text"];
+    if (png) [item setData:png forType:@"public.png"];
+    [_items addObject:item];
+    _changeCount++;
+}
+
+- (void)hk_pushStringToUIPasteboard:(NSString *)string forType:(NSString *)type {
+    if (![self hk_isGeneral] || !string) return;
+    if (![type isEqualToString:@"public.utf8-plain-text"] && ![type isEqualToString:@"NSStringPboardType"]) return;
+    id pb = hk_ui_general_pasteboard();
+    if (!pb) return;
+    ((void (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("setString:"), string);
+    _lastUIChangeCount = ((NSInteger (*)(id, SEL))objc_msgSend)(pb, sel_registerName("changeCount"));
+}
+
+- (void)hk_pushDataToUIPasteboard:(NSData *)data forType:(NSString *)type {
+    if (![self hk_isGeneral] || !data || !type) return;
+    id pb = hk_ui_general_pasteboard();
+    if (!pb) return;
+    if ([type isEqualToString:@"public.utf8-plain-text"] || [type isEqualToString:@"NSStringPboardType"]) {
+        NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (s) ((void (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("setString:"), s);
+    } else if ([type isEqualToString:@"public.png"] || [type isEqualToString:@"public.tiff"] || [type isEqualToString:@"public.html"]) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(pb, sel_registerName("setData:forPasteboardType:"), data, type);
+    }
+    _lastUIChangeCount = ((NSInteger (*)(id, SEL))objc_msgSend)(pb, sel_registerName("changeCount"));
+}
+#endif
 
 + (NSPasteboard *)pasteboardWithName:(NSPasteboardName)name {
     if (!name) return nil;
@@ -665,6 +721,7 @@ static os_unfair_lock g_boards_lock = OS_UNFAIR_LOCK_INIT;
     if (!p) {
         p = [[NSPasteboard alloc] init];
         p->_name = [name copy];
+        p->_lastUIChangeCount = -1;
         p->_items = [NSMutableArray array];
         p->_owners = [NSMutableDictionary dictionary];
         g_boards[name] = p;
@@ -678,7 +735,12 @@ static os_unfair_lock g_boards_lock = OS_UNFAIR_LOCK_INIT;
 }
 + (NSArray<NSString *> *)typesFilterableTo:(NSString *)type { return type ? @[ type ] : @[]; }
 - (NSPasteboardName)name { return _name; }
-- (NSInteger)changeCount { return _changeCount; }
+- (NSInteger)changeCount {
+#if TARGET_OS_IPHONE
+    [self hk_pullFromUIPasteboard];
+#endif
+    return _changeCount;
+}
 - (void)releaseGlobally {
     os_unfair_lock_lock(&g_boards_lock);
     if (g_boards[_name] == self) [g_boards removeObjectForKey:_name];
@@ -713,6 +775,9 @@ static os_unfair_lock g_boards_lock = OS_UNFAIR_LOCK_INIT;
     return [self addTypes:types owner:owner];
 }
 - (NSArray<NSPasteboardType> *)types {
+#if TARGET_OS_IPHONE
+    [self hk_pullFromUIPasteboard];
+#endif
     NSMutableArray *all = [NSMutableArray array];
     for (NSPasteboardItem *i in _items)
         for (NSString *t in i.types)
@@ -725,12 +790,32 @@ static os_unfair_lock g_boards_lock = OS_UNFAIR_LOCK_INIT;
         if ([have containsObject:t]) return t;
     return nil;
 }
-- (NSArray<NSPasteboardItem *> *)pasteboardItems { return [_items copy]; }
+- (NSArray<NSPasteboardItem *> *)pasteboardItems {
+#if TARGET_OS_IPHONE
+    [self hk_pullFromUIPasteboard];
+#endif
+    return [_items copy];
+}
 - (NSUInteger)indexOfPasteboardItem:(NSPasteboardItem *)item { return [_items indexOfObjectIdenticalTo:item]; }
-- (BOOL)setString:(NSString *)string forType:(NSPasteboardType)type { return [[self hk_first] setString:string forType:type]; }
-- (BOOL)setData:(NSData *)data forType:(NSPasteboardType)type { return [[self hk_first] setData:data forType:type]; }
+- (BOOL)setString:(NSString *)string forType:(NSPasteboardType)type {
+    BOOL ok = [[self hk_first] setString:string forType:type];
+#if TARGET_OS_IPHONE
+    if (ok) [self hk_pushStringToUIPasteboard:string forType:type];
+#endif
+    return ok;
+}
+- (BOOL)setData:(NSData *)data forType:(NSPasteboardType)type {
+    BOOL ok = [[self hk_first] setData:data forType:type];
+#if TARGET_OS_IPHONE
+    if (ok) [self hk_pushDataToUIPasteboard:data forType:type];
+#endif
+    return ok;
+}
 - (BOOL)setPropertyList:(id)list forType:(NSPasteboardType)type { return [[self hk_first] setPropertyList:list forType:type]; }
 - (NSPasteboardItem *)hk_itemWithType:(NSString *)type {
+#if TARGET_OS_IPHONE
+    [self hk_pullFromUIPasteboard];
+#endif
     for (NSPasteboardItem *i in _items)
         if ([i.types containsObject:type]) return i;
     return nil;

@@ -66,6 +66,7 @@ struct TlImage {
     const struct dyld_info_command *dyldinfo;
     uint64_t entryoff;
     int has_main;
+    int is_arm64e;
     int initialized, visiting;
     pthread_key_t tlv_key;
     uint64_t tlv_start, tlv_size, tlv_init_size; /* vmaddrs */
@@ -271,7 +272,9 @@ static int pick_slice(TlImage *im, char *err, size_t errlen) {
         int swap = magic == FAT_CIGAM || magic == FAT_CIGAM_64, wide = magic == FAT_CIGAM_64 || magic == FAT_MAGIC_64;
         const struct fat_header *fh = (const void *)m;
         uint32_t n = swap ? OSSwapInt32(fh->nfat_arch) : fh->nfat_arch;
-        int saw_arm64e = 0, saw_x86 = 0;
+        int saw_x86 = 0;
+        const uint8_t *arm64e_slice = NULL;
+        size_t arm64e_len = 0;
         for (uint32_t i = 0; i < n; i++) {
             uint32_t cpu, sub;
             uint64_t off, size;
@@ -290,15 +293,24 @@ static int pick_slice(TlImage *im, char *err, size_t errlen) {
             }
             if (cpu == CPU_TYPE_X86_64) saw_x86 = 1;
             if (cpu != CPU_TYPE_ARM64) continue;
-            /* Plain arm64 is subtype 0 or 1; 2 (and newer values, 12 on macOS 27) are arm64e with pointer authentication. */
-            if ((sub & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) { saw_arm64e = 1; continue; }
             if (off + size > im->maplen) break;
+            /* Plain arm64 is subtype 0 or 1; 2 (and newer values, 12 on macOS 27) are arm64e with pointer authentication. */
+            if ((sub & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) {
+                if (!arm64e_slice) { arm64e_slice = m + off; arm64e_len = size; }
+                continue;
+            }
             im->slice = m + off;
             im->slicelen = size;
+            im->is_arm64e = 0;
             return 0;
         }
-        set_err(err, errlen, "%s has no arm64 code%s", im->path,
-                saw_arm64e ? " (only arm64e, Apple's own)" : saw_x86 ? " (Intel only)" : "");
+        if (arm64e_slice) {
+            im->slice = arm64e_slice;
+            im->slicelen = arm64e_len;
+            im->is_arm64e = 1;
+            return 0;
+        }
+        set_err(err, errlen, "%s has no arm64 code%s", im->path, saw_x86 ? " (Intel only)" : "");
         return -1;
     }
     if (magic != MH_MAGIC_64) {
@@ -306,11 +318,12 @@ static int pick_slice(TlImage *im, char *err, size_t errlen) {
         return -1;
     }
     const struct mach_header_64 *mh = (const void *)m;
-    if (mh->cputype != CPU_TYPE_ARM64 || (mh->cpusubtype & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) {
+    if (mh->cputype != CPU_TYPE_ARM64) {
         set_err(err, errlen, "%s is %s, not arm64", im->path,
-                mh->cputype == CPU_TYPE_X86_64 ? "Intel" : mh->cputype == CPU_TYPE_ARM64 ? "arm64e" : "another CPU's code");
+                mh->cputype == CPU_TYPE_X86_64 ? "Intel" : "another CPU's code");
         return -1;
     }
+    im->is_arm64e = ((mh->cpusubtype & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) ? 1 : 0;
     im->slice = m;
     im->slicelen = im->maplen;
     return 0;
@@ -479,6 +492,68 @@ static int inplace_works(void) {
     return ok;
 }
 
+/* Rewrite arm64e pointer-authentication instructions in executable sections to plain arm64 equivalents
+   so arm64e-only binaries run natively inside an arm64 process without PAC traps. */
+static uint32_t rewrite_pac_insn(uint32_t w) {
+    const uint32_t NOP = 0xD503201Fu;
+    /* Hint-space PAC/AUT/XPACLRI: pacia1716..autib1716, paciaz..autibsp, xpaclri */
+    if (w == 0xD50320FFu || (w & 0xFFFFFF3Fu) == 0xD503211Fu || (w & 0xFFFFFF1Fu) == 0xD503231Fu) return NOP;
+    /* Data-processing 1-source PAC/AUT/XPACI/XPACD and PACGA */
+    if ((w & 0xFFFFE000u) == 0xDAC10000u || (w & 0xFFFFFBE0u) == 0xDAC143E0u || (w & 0xFFE0FC00u) == 0x9AC03000u) return NOP;
+    /* RETAA / RETAB -> RET */
+    if (w == 0xD65F0BFFu || w == 0xD65F0FFFu) return 0xD65F03C0u;
+    /* BRAAZ / BRABZ -> BR Xn; BLRAAZ / BLRABZ -> BLR Xn */
+    if ((w & 0xFFFFF81Fu) == 0xD61F081Fu) return 0xD61F0000u | (w & 0x3E0u);
+    if ((w & 0xFFFFF81Fu) == 0xD63F081Fu) return 0xD63F0000u | (w & 0x3E0u);
+    /* BRAA / BRAB -> BR Xn; BLRAA / BLRAB -> BLR Xn */
+    if ((w & 0xFFFFF800u) == 0xD71F0800u) return 0xD61F0000u | (w & 0x3E0u);
+    if ((w & 0xFFFFF800u) == 0xD73F0800u) return 0xD63F0000u | (w & 0x3E0u);
+    /* LDRAA / LDRAB -> LDR / LDUR */
+    if ((w & 0xFF200400u) == 0xF8200400u) {
+        uint32_t s_bit = (w >> 22) & 1u;
+        uint32_t imm9 = (w >> 12) & 0x1FFu;
+        uint32_t wb = (w >> 11) & 1u;
+        uint32_t rn = (w >> 5) & 0x1Fu;
+        uint32_t rt = w & 0x1Fu;
+        int32_t simm10 = (int32_t)(s_bit ? (imm9 | ~0x1FFu) : imm9);
+        int32_t byte_off = simm10 * 8;
+        if (!wb && simm10 >= 0) return 0xF9400000u | (imm9 << 10) | (rn << 5) | rt;
+        if (!wb && byte_off >= -256 && byte_off <= 255)
+            return 0xF8400000u | (((uint32_t)byte_off & 0x1FFu) << 12) | (rn << 5) | rt;
+        if (wb && byte_off >= -256 && byte_off <= 255)
+            return 0xF8400C00u | (((uint32_t)byte_off & 0x1FFu) << 12) | (rn << 5) | rt;
+    }
+    return w;
+}
+
+static void strip_arm64e_pac_seg(TlImage *im, const TlSeg *g, uint8_t *rx_dst, uint64_t copy) {
+    if (!im->is_arm64e) return;
+    uint8_t *rw_base = rx_dst + g_host->rw_diff;
+    size_t stripped = 0;
+    FOR_EACH_CMD(im, lc) {
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *s = (const void *)lc;
+        if (s->vmaddr != g->vmaddr) continue;
+        const struct section_64 *secs = (const void *)(s + 1);
+        for (uint32_t k = 0; k < s->nsects; k++) {
+            if (!(secs[k].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS))) continue;
+            if (secs[k].addr < g->vmaddr) continue;
+            uint64_t off = secs[k].addr - g->vmaddr;
+            if (off >= copy) continue;
+            uint64_t len = secs[k].size;
+            if (off + len > copy) len = copy - off;
+            uint32_t *insns = (uint32_t *)(rw_base + off);
+            uint64_t count = len / 4;
+            for (uint64_t j = 0; j < count; j++) {
+                uint32_t orig = insns[j];
+                uint32_t repl = rewrite_pac_insn(orig);
+                if (repl != orig) { insns[j] = repl; stripped++; }
+            }
+        }
+    }
+    if (stripped) tl_log("%s: stripped %zu arm64e PAC instructions in %s", im->path, stripped, g->name);
+}
+
 static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
     uint8_t *base = mmap(NULL, im->vmsize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (base == MAP_FAILED) { set_err(err, errlen, "%s: no address space (%s)", im->path, strerror(errno)); return -1; }
@@ -495,6 +570,7 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
             uint8_t *rx = region_take(span);
             if (!rx) { set_err(err, errlen, "%s: the executable region is full", im->path); return -1; }
             code_write(rx, im->slice + g->fileoff, copy);
+            strip_arm64e_pac_seg(im, g, rx, copy);
             code_finish(rx, span);
             if (alias_code(dst, rx, span)) { set_err(err, errlen, "%s: cannot map code segment %s", im->path, g->name); return -1; }
         } else {
@@ -523,6 +599,7 @@ static int map_segments(TlImage *im, char *err, size_t errlen) {
         if (g->fileoff + copy > im->slicelen) { set_err(err, errlen, "%s: segment %s is cut short", im->path, g->name); return -1; }
         if (g->prot & VM_PROT_EXECUTE) {
             code_write(dst, im->slice + g->fileoff, copy); /* the rest of the region is still zero: it is never reused */
+            strip_arm64e_pac_seg(im, g, dst, copy);
             code_finish(dst, span);
         } else {
             if (g_data_inplace == 1) {
@@ -582,6 +659,20 @@ static int expand_path(TlImage *im, const char *in, char *out, size_t len) {
                 if (!expand_path(who, who->rpaths[i], base, sizeof base)) continue;
                 snprintf(out, len, "%s/%s", base, in + 7);
                 if (file_exists(out)) return 1;
+            }
+        }
+        /* Fallback for bundled helpers without LC_RPATH: walk up to 8 parent directories looking for the dylib. */
+        if (im->dir && im->dir[0]) {
+            char dir[PATH_MAX];
+            snprintf(dir, sizeof dir, "%s", im->dir);
+            for (int up = 0; up < 8; up++) {
+                snprintf(out, len, "%s/%s", dir, in + 7);
+                if (file_exists(out)) return 1;
+                snprintf(out, len, "%s/Frameworks/%s", dir, in + 7);
+                if (file_exists(out)) return 1;
+                char *slash = strrchr(dir, '/');
+                if (!slash || slash == dir) break;
+                *slash = 0;
             }
         }
         return 0;
@@ -2151,6 +2242,11 @@ static int cmp_u64(const void *a, const void *b) {
 
 /* Which imports the image calls through its stubs (adrp x16; ldr x16, [x16, #slot]; br x16): a flag per import,
    from the pointer slots the stubs load and the chains that bind those slots. NULL if it cannot tell. */
+static int is_arm64e_ptr_fmt(uint16_t fmt) {
+    return fmt == DYLD_CHAINED_PTR_ARM64E || fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND ||
+           fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 || fmt == DYLD_CHAINED_PTR_ARM64E_KERNEL;
+}
+
 static uint8_t *called_imports(TlImage *im, const struct dyld_chained_fixups_header *h, const uint8_t *data) {
     uint64_t size = 0;
     uint8_t *stubs = find_section(im, "__TEXT", "__stubs", &size);
@@ -2172,7 +2268,10 @@ static uint8_t *called_imports(TlImage *im, const struct dyld_chained_fixups_hea
     for (uint32_t s = 0; s < starts->seg_count; s++) {
         if (!starts->seg_info_offset[s]) continue;
         const struct dyld_chained_starts_in_segment *seg = (const void *)((const uint8_t *)starts + starts->seg_info_offset[s]);
-        if (seg->pointer_format != DYLD_CHAINED_PTR_64 && seg->pointer_format != DYLD_CHAINED_PTR_64_OFFSET) continue;
+        uint16_t fmt = seg->pointer_format;
+        int arm64e = is_arm64e_ptr_fmt(fmt);
+        if (!arm64e && fmt != DYLD_CHAINED_PTR_64 && fmt != DYLD_CHAINED_PTR_64_OFFSET) continue;
+        uint64_t stride = arm64e ? (fmt == DYLD_CHAINED_PTR_ARM64E_KERNEL ? 4 : 8) : 4;
         for (uint32_t pg = 0; pg < seg->page_count; pg++) {
             uint16_t off = seg->page_start[pg];
             if (off == DYLD_CHAINED_PTR_START_NONE) continue;
@@ -2180,14 +2279,25 @@ static uint8_t *called_imports(TlImage *im, const struct dyld_chained_fixups_hea
             for (;;) {
                 uint64_t raw;
                 memcpy(&raw, loc, 8);
-                if (raw >> 63) {
-                    uint32_t ordinal = raw & 0xFFFFFF;
-                    uint64_t at = (uint64_t)loc;
-                    if (ordinal < h->imports_count && bsearch(&at, slots, m, sizeof *slots, cmp_u64)) called[ordinal] = 1;
+                uint64_t next;
+                if (arm64e) {
+                    int bind = (int)((raw >> 62) & 1);
+                    next = (raw >> 51) & 0x7FF;
+                    if (bind) {
+                        uint32_t ordinal = fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 ? (uint32_t)(raw & 0xFFFFFF) : (uint32_t)(raw & 0xFFFF);
+                        uint64_t at = (uint64_t)loc;
+                        if (ordinal < h->imports_count && bsearch(&at, slots, m, sizeof *slots, cmp_u64)) called[ordinal] = 1;
+                    }
+                } else {
+                    if (raw >> 63) {
+                        uint32_t ordinal = raw & 0xFFFFFF;
+                        uint64_t at = (uint64_t)loc;
+                        if (ordinal < h->imports_count && bsearch(&at, slots, m, sizeof *slots, cmp_u64)) called[ordinal] = 1;
+                    }
+                    next = (raw >> 51) & 0xFFF;
                 }
-                uint64_t next = (raw >> 51) & 0xFFF;
                 if (!next) break;
-                loc += next * 4;
+                loc += next * stride;
             }
         }
     }
@@ -2255,11 +2365,14 @@ static int fixup_chained(TlImage *im, char *err, size_t errlen) {
     for (uint32_t s = 0; s < starts->seg_count; s++) {
         if (!starts->seg_info_offset[s]) continue;
         const struct dyld_chained_starts_in_segment *seg = (const void *)((const uint8_t *)starts + starts->seg_info_offset[s]);
-        if (seg->pointer_format != DYLD_CHAINED_PTR_64 && seg->pointer_format != DYLD_CHAINED_PTR_64_OFFSET) {
-            set_err(err, errlen, "%s: pointer format %u (arm64e?) is not supported", im->path, seg->pointer_format);
+        uint16_t fmt = seg->pointer_format;
+        int arm64e = is_arm64e_ptr_fmt(fmt);
+        if (!arm64e && fmt != DYLD_CHAINED_PTR_64 && fmt != DYLD_CHAINED_PTR_64_OFFSET) {
+            set_err(err, errlen, "%s: pointer format %u is not supported", im->path, fmt);
             free(targets);
             return -1;
         }
+        uint64_t stride = arm64e ? (fmt == DYLD_CHAINED_PTR_ARM64E_KERNEL ? 4 : 8) : 4;
         for (uint32_t pg = 0; pg < seg->page_count; pg++) {
             uint16_t off = seg->page_start[pg];
             if (off == DYLD_CHAINED_PTR_START_NONE) continue;
@@ -2268,7 +2381,28 @@ static int fixup_chained(TlImage *im, char *err, size_t errlen) {
                 uint64_t raw;
                 memcpy(&raw, loc, 8);
                 uint64_t next, val;
-                if (raw >> 63) { /* bind */
+                if (arm64e) {
+                    int auth = (int)((raw >> 63) & 1);
+                    int bind = (int)((raw >> 62) & 1);
+                    next = (raw >> 51) & 0x7FF;
+                    if (bind) {
+                        uint32_t ordinal = fmt == DYLD_CHAINED_PTR_ARM64E_USERLAND24 ? (uint32_t)(raw & 0xFFFFFF) : (uint32_t)(raw & 0xFFFF);
+                        val = ordinal < h->imports_count ? targets[ordinal] : 0;
+                        if (!auth && val) {
+                            int64_t addend = (int64_t)((raw >> 32) & 0x7FFFF);
+                            if (addend & 0x40000) addend -= 0x80000;
+                            val += (uint64_t)addend;
+                        }
+                    } else if (auth) {
+                        uint64_t target = raw & 0xFFFFFFFFull;
+                        val = (uint64_t)im->base + target;
+                    } else {
+                        uint64_t target = raw & 0x7FFFFFFFFFFull, high8 = (raw >> 43) & 0xFF;
+                        val = fmt == DYLD_CHAINED_PTR_ARM64E ? target + (uint64_t)im->slide
+                                                             : (uint64_t)im->base + target;
+                        val |= high8 << 56;
+                    }
+                } else if (raw >> 63) { /* bind */
                     uint32_t ordinal = raw & 0xFFFFFF;
                     uint64_t addend = (raw >> 24) & 0xFF;
                     next = (raw >> 51) & 0xFFF;
@@ -2277,13 +2411,13 @@ static int fixup_chained(TlImage *im, char *err, size_t errlen) {
                 } else {
                     uint64_t target = raw & 0xFFFFFFFFFull, high8 = (raw >> 36) & 0xFF;
                     next = (raw >> 51) & 0xFFF;
-                    val = seg->pointer_format == DYLD_CHAINED_PTR_64 ? target + (uint64_t)im->slide
-                                                                      : (uint64_t)im->base + target;
+                    val = fmt == DYLD_CHAINED_PTR_64 ? target + (uint64_t)im->slide
+                                                     : (uint64_t)im->base + target;
                     val |= high8 << 56;
                 }
                 memcpy(loc, &val, 8);
                 if (!next) break;
-                loc += next * 4;
+                loc += next * stride;
             }
         }
     }

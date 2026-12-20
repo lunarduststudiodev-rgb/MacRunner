@@ -69,8 +69,19 @@ static Class hk_objc_getMetaClass(const char *name) {
 }
 static Class hk_NSClassFromString(NSString *name) { return own_class(name.UTF8String) ?: NSClassFromString(name); }
 
+OSStatus hk_sec_item_add(CFDictionaryRef attrs, CFTypeRef *result);
+OSStatus hk_sec_item_copy_matching(CFDictionaryRef query, CFTypeRef *result);
+OSStatus hk_sec_item_update(CFDictionaryRef query, CFDictionaryRef attrsToUpdate);
+OSStatus hk_sec_item_delete(CFDictionaryRef query);
+
 void *hk_lookup(const char *install_name, const char *symbol) {
     if (!symbol || symbol[0] != '_') return NULL;
+    /* Guest SecItem* calls use MacRunner's plist-backed Keychain to avoid -34018 on sideloaded builds
+       without shadowing the host app's real Security.framework symbols. */
+    if (!strcmp(symbol, "_SecItemAdd")) return (void *)hk_sec_item_add;
+    if (!strcmp(symbol, "_SecItemCopyMatching")) return (void *)hk_sec_item_copy_matching;
+    if (!strcmp(symbol, "_SecItemUpdate")) return (void *)hk_sec_item_update;
+    if (!strcmp(symbol, "_SecItemDelete")) return (void *)hk_sec_item_delete;
     static const struct { const char *name; void *fn; } by_name[] = {
         {"_objc_getClass", (void *)hk_objc_getClass}, {"_objc_lookUpClass", (void *)hk_objc_lookUpClass},
         {"_objc_getRequiredClass", (void *)hk_objc_getRequiredClass}, {"_objc_getMetaClass", (void *)hk_objc_getMetaClass},

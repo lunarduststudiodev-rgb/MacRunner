@@ -314,35 +314,72 @@ static _Atomic int runs;
 int henge_tl_ran_program(void) { return atomic_load(&runs); }
 void henge_tl_mark_ran(void) { atomic_store(&runs, 1); }
 
-#define TL_CLI_SLOTS 4
+#define TL_CLI_SLOTS 8
 static pthread_mutex_t g_cli_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     char path[1024];
     TlImage *exe;
+    int active_runs;
+    uint64_t last_used;
 } g_cli_cache[TL_CLI_SLOTS];
 static int g_cli_used = 0;
+static uint64_t g_cli_seq = 0;
+
+void henge_tl_reset_cli_slots(void) {
+    pthread_mutex_lock(&g_cli_lock);
+    for (int i = 0; i < TL_CLI_SLOTS; i++) {
+        if (g_cli_cache[i].active_runs == 0) {
+            g_cli_cache[i].path[0] = '\0';
+            g_cli_cache[i].exe = NULL;
+            g_cli_cache[i].last_used = 0;
+        }
+    }
+    int max_used = 0;
+    for (int i = 0; i < TL_CLI_SLOTS; i++) {
+        if (g_cli_cache[i].exe) max_used = i + 1;
+    }
+    g_cli_used = max_used;
+    pthread_mutex_unlock(&g_cli_lock);
+}
 
 int henge_tl_run(const char *path, const char *out_path, char *err, size_t errlen) {
     int vm = henge_vm_state();
     if (vm == 1 || vm == 3 || vm == 4) return snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once."), -1;
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
     if (!jit || !jit->rw_addr || !jit->rx_addr) return snprintf(err, errlen, "Turn on JIT first."), -1;
-    if (jit->size < 4 * (size_t)TL_REGION) return snprintf(err, errlen, "The JIT region is too small."), -1;
+    if (jit->size < 2 * (size_t)TL_REGION) return snprintf(err, errlen, "The JIT region is too small."), -1;
+    int max_slots = (int)(jit->size / (size_t)TL_REGION) - 1;
+    if (max_slots > TL_CLI_SLOTS) max_slots = TL_CLI_SLOTS;
+    if (max_slots < 1) max_slots = 1;
 
     TlImage *exe = NULL;
+    int slot = -1;
     pthread_mutex_lock(&g_cli_lock);
-    for (int i = 0; i < g_cli_used; i++) {
-        if (strcmp(g_cli_cache[i].path, path) == 0) {
+    for (int i = 0; i < g_cli_used && i < max_slots; i++) {
+        if (g_cli_cache[i].exe && strcmp(g_cli_cache[i].path, path) == 0) {
             exe = g_cli_cache[i].exe;
+            slot = i;
             break;
         }
     }
     if (!exe) {
-        if (g_cli_used >= TL_CLI_SLOTS) {
-            pthread_mutex_unlock(&g_cli_lock);
-            return snprintf(err, errlen, "Maximum %d distinct CLI binaries per launch reached.", TL_CLI_SLOTS), -1;
+        /* Prefer an empty slot first; if all slots are populated, recycle the least-recently-used idle slot. */
+        for (int i = 0; i < max_slots; i++) {
+            if (!g_cli_cache[i].exe) { slot = i; break; }
         }
-        int slot = g_cli_used;
+        if (slot < 0) {
+            uint64_t oldest = UINT64_MAX;
+            for (int i = 0; i < max_slots; i++) {
+                if (g_cli_cache[i].active_runs == 0 && g_cli_cache[i].last_used < oldest) {
+                    oldest = g_cli_cache[i].last_used;
+                    slot = i;
+                }
+            }
+        }
+        if (slot < 0) {
+            pthread_mutex_unlock(&g_cli_lock);
+            return snprintf(err, errlen, "All %d concurrent CLI slots are currently busy.", max_slots), -1;
+        }
         size_t at = jit->size - (size_t)(slot + 1) * TL_REGION;
         TlHost host;
         memset(&host, 0, sizeof host);
@@ -359,9 +396,11 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
         }
         strlcpy(g_cli_cache[slot].path, path, sizeof(g_cli_cache[slot].path));
         g_cli_cache[slot].exe = exe;
-        g_cli_used++;
+        if (slot + 1 > g_cli_used) g_cli_used = slot + 1;
         fprintf(stderr, "henge: tl: loaded CLI at %p, %zu bytes, %d missing symbols\n", tl_image_base(exe), tl_image_size(exe), tl_missing_count());
     }
+    g_cli_cache[slot].active_runs++;
+    g_cli_cache[slot].last_used = ++g_cli_seq;
     pthread_mutex_unlock(&g_cli_lock);
 
     char *arg_buf = NULL;
@@ -386,6 +425,10 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
     pthread_attr_destroy(&attr);
     if (started) pthread_join(t, NULL);
 
+    pthread_mutex_lock(&g_cli_lock);
+    if (slot >= 0 && slot < TL_CLI_SLOTS && g_cli_cache[slot].active_runs > 0) g_cli_cache[slot].active_runs--;
+    pthread_mutex_unlock(&g_cli_lock);
+
     fflush(NULL);
     if (saved1 >= 0) dup2(saved1, 1), close(saved1);
     if (saved2 >= 0) dup2(saved2, 2), close(saved2);
@@ -399,8 +442,9 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
 }
 
 
-/* ---- built-in streaming tar extractor (USTAR + PAX + GNU LongLink + base-256 + gzip/bzip2) ---- */
+/* ---- built-in streaming tar extractor (USTAR + PAX + GNU LongLink + base-256 + gzip/bzip2/xz) ---- */
 #include <bzlib.h>
+#include <compression.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -425,7 +469,8 @@ void henge_tl_tar_progress(unsigned long long *done, unsigned long long *total) 
 typedef enum {
     TL_TAR_PLAIN = 0,
     TL_TAR_GZIP = 1,
-    TL_TAR_BZIP2 = 2
+    TL_TAR_BZIP2 = 2,
+    TL_TAR_XZ = 3
 } TlTarKind;
 
 typedef struct {
@@ -434,6 +479,11 @@ typedef struct {
     gzFile gz;
     BZFILE *bz;
     int bz_eof;
+    compression_stream xz;
+    int xz_init;
+    int xz_eof;
+    unsigned char *xz_in;
+    size_t xz_in_cap;
 } TlTarStream;
 
 static int tl_tar_stream_open(TlTarStream *s, const char *path, char *err, size_t errlen) {
@@ -447,9 +497,26 @@ static int tl_tar_stream_open(TlTarStream *s, const char *path, char *err, size_
     size_t got = fread(magic, 1, sizeof(magic), fp);
     if (got >= 6 && magic[0] == 0xfd && magic[1] == '7' && magic[2] == 'z' &&
         magic[3] == 'X' && magic[4] == 'Z' && magic[5] == 0x00) {
-        fclose(fp);
-        if (err && errlen) snprintf(err, errlen, "xz tar (.tar.xz) is not supported; repack with tar -cf or tar -czf");
-        return -1;
+        rewind(fp);
+        if (compression_stream_init(&s->xz, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) != COMPRESSION_STATUS_OK) {
+            fclose(fp);
+            if (err && errlen) snprintf(err, errlen, "cannot initialize xz decoder for %s", path);
+            return -1;
+        }
+        s->xz_in_cap = 65536;
+        s->xz_in = malloc(s->xz_in_cap);
+        if (!s->xz_in) {
+            compression_stream_destroy(&s->xz);
+            fclose(fp);
+            if (err && errlen) snprintf(err, errlen, "out of memory opening xz archive %s", path);
+            return -1;
+        }
+        s->xz.src_ptr = s->xz_in;
+        s->xz.src_size = 0;
+        s->xz_init = 1;
+        s->fp = fp;
+        s->kind = TL_TAR_XZ;
+        return 0;
     }
     if (got >= 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
         fclose(fp);
@@ -490,6 +557,11 @@ static void tl_tar_stream_close(TlTarStream *s) {
         int bzerr = BZ_OK;
         if (s->bz) { BZ2_bzReadClose(&bzerr, s->bz); s->bz = NULL; }
         if (s->fp) { fclose(s->fp); s->fp = NULL; }
+    } else if (s->kind == TL_TAR_XZ) {
+        if (s->xz_init) { compression_stream_destroy(&s->xz); s->xz_init = 0; }
+        free(s->xz_in);
+        s->xz_in = NULL;
+        if (s->fp) { fclose(s->fp); s->fp = NULL; }
     } else if (s->fp) {
         fclose(s->fp);
         s->fp = NULL;
@@ -501,7 +573,7 @@ static void tl_tar_stream_update_progress(TlTarStream *s, uint64_t pos) {
     if (s->kind == TL_TAR_GZIP && s->gz) {
         z_off_t off = gzoffset(s->gz);
         if (off >= 0) reported = (uint64_t)off;
-    } else if (s->kind == TL_TAR_BZIP2 && s->fp) {
+    } else if ((s->kind == TL_TAR_BZIP2 || s->kind == TL_TAR_XZ) && s->fp) {
         off_t off = ftello(s->fp);
         if (off >= 0) reported = (uint64_t)off;
     }
@@ -526,6 +598,31 @@ static ssize_t tl_tar_stream_read(TlTarStream *s, void *dst, size_t n) {
             total += (size_t)r;
         }
         return (ssize_t)total;
+    }
+    if (s->kind == TL_TAR_XZ) {
+        if (s->xz_eof) return 0;
+        s->xz.dst_ptr = (uint8_t *)dst;
+        s->xz.dst_size = n;
+        while (s->xz.dst_size > 0) {
+            int flags = 0;
+            if (s->xz.src_size == 0) {
+                size_t got = fread(s->xz_in, 1, s->xz_in_cap, s->fp);
+                if (got == 0) {
+                    if (ferror(s->fp)) return -1;
+                    flags = COMPRESSION_STREAM_FINALIZE;
+                }
+                s->xz.src_ptr = s->xz_in;
+                s->xz.src_size = got;
+            }
+            compression_status st = compression_stream_process(&s->xz, flags);
+            if (st == COMPRESSION_STATUS_END) {
+                s->xz_eof = 1;
+                break;
+            }
+            if (st == COMPRESSION_STATUS_ERROR) return -1;
+            if (flags == COMPRESSION_STREAM_FINALIZE && s->xz.dst_size == n) break;
+        }
+        return (ssize_t)(n - s->xz.dst_size);
     }
     if (s->bz_eof) return 0;
     size_t total = 0;
@@ -1122,3 +1219,489 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
     }
     return -1;
 }
+
+/* ---- built-in macOS .pkg (XAR + pbzx/gzip + cpio) extractor ---- */
+
+static uint16_t pkg_be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static uint32_t pkg_be32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+static uint64_t pkg_be64(const uint8_t *p) { return ((uint64_t)pkg_be32(p) << 32) | pkg_be32(p + 4); }
+
+static uint64_t pkg_parse_octal(const char *s, size_t n) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] >= '0' && s[i] <= '7') v = (v << 3) | (uint64_t)(s[i] - '0');
+    }
+    return v;
+}
+
+static uint64_t pkg_parse_hex(const char *s, size_t n) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (uint64_t)(c - 'A' + 10);
+    }
+    return v;
+}
+
+static int pkg_extract_cpio_file(FILE *cpio, const char *dest_dir, int *out_entries, char *err, size_t errlen) {
+    unsigned char hdr[110];
+    unsigned char *buf = malloc(256 * 1024);
+    if (!buf) { tl_tar_set_err(err, errlen, "out of memory extracting pkg payload"); return -1; }
+    int rc = 0;
+    for (;;) {
+        if (fread(hdr, 1, 6, cpio) < 6) break;
+        int is_odc = (memcmp(hdr, "070707", 6) == 0);
+        int is_newc = (memcmp(hdr, "070701", 6) == 0 || memcmp(hdr, "070702", 6) == 0);
+        if (!is_odc && !is_newc) {
+            tl_tar_set_err(err, errlen, "unsupported cpio format inside pkg payload");
+            rc = -1; break;
+        }
+        uint64_t mode = 0, namesize = 0, filesize = 0;
+        size_t hdr_len = is_odc ? 76 : 110;
+        if (fread(hdr + 6, 1, hdr_len - 6, cpio) < hdr_len - 6) {
+            tl_tar_set_err(err, errlen, "truncated cpio header in pkg");
+            rc = -1; break;
+        }
+        if (is_odc) {
+            mode = pkg_parse_octal((const char *)hdr + 18, 6);
+            namesize = pkg_parse_octal((const char *)hdr + 59, 6);
+            filesize = pkg_parse_octal((const char *)hdr + 65, 11);
+        } else {
+            mode = pkg_parse_hex((const char *)hdr + 14, 8);
+            filesize = pkg_parse_hex((const char *)hdr + 54, 8);
+            namesize = pkg_parse_hex((const char *)hdr + 94, 8);
+        }
+        if (namesize == 0 || namesize > 4096) {
+            tl_tar_set_err(err, errlen, "invalid cpio path length in pkg");
+            rc = -1; break;
+        }
+        char rawname[4097];
+        if (fread(rawname, 1, (size_t)namesize, cpio) < (size_t)namesize) {
+            tl_tar_set_err(err, errlen, "truncated cpio filename in pkg");
+            rc = -1; break;
+        }
+        rawname[namesize] = '\0';
+        size_t name_pad = is_newc ? ((4 - ((hdr_len + (size_t)namesize) & 3)) & 3) : 0;
+        if (name_pad && fseeko(cpio, (off_t)name_pad, SEEK_CUR) != 0) { rc = -1; break; }
+
+        if (strcmp(rawname, "TRAILER!!!") == 0) break;
+
+        size_t data_pad = is_newc ? ((4 - ((size_t)filesize & 3)) & 3) : 0;
+        char rel[PATH_MAX];
+        if (!tl_tar_sanitize_rel(rawname, rel, sizeof rel) || rel[0] == '\0' || tl_tar_is_junk(rel)) {
+            if (fseeko(cpio, (off_t)(filesize + data_pad), SEEK_CUR) != 0) { rc = -1; break; }
+            continue;
+        }
+        /* Strip leading "Applications/" so .app bundles land directly in Mac Apps. */
+        const char *use_rel = rel;
+        if (strncmp(use_rel, "Applications/", 13) == 0) use_rel += 13;
+        if (use_rel[0] == '\0') {
+            if (fseeko(cpio, (off_t)(filesize + data_pad), SEEK_CUR) != 0) { rc = -1; break; }
+            continue;
+        }
+
+        char full[PATH_MAX];
+        if (snprintf(full, sizeof full, "%s/%s", dest_dir, use_rel) >= (int)sizeof full) {
+            if (fseeko(cpio, (off_t)(filesize + data_pad), SEEK_CUR) != 0) { rc = -1; break; }
+            continue;
+        }
+        mode_t ftype = (mode_t)(mode & S_IFMT);
+        if (ftype == S_IFDIR) {
+            tl_tar_mkdirs_under(dest_dir, use_rel, 0755);
+            if (filesize + data_pad > 0) fseeko(cpio, (off_t)(filesize + data_pad), SEEK_CUR);
+            (*out_entries)++;
+        } else if (ftype == S_IFLNK && filesize < PATH_MAX) {
+            char target[PATH_MAX];
+            if (fread(target, 1, (size_t)filesize, cpio) < (size_t)filesize) { rc = -1; break; }
+            target[filesize] = '\0';
+            if (data_pad) fseeko(cpio, (off_t)data_pad, SEEK_CUR);
+            char parent[PATH_MAX];
+            tl_tar_parent(use_rel, parent, sizeof parent);
+            if (parent[0]) tl_tar_mkdirs_under(dest_dir, parent, 0755);
+            unlink(full);
+            symlink(target, full);
+            (*out_entries)++;
+        } else if (ftype == S_IFREG) {
+            char parent[PATH_MAX];
+            tl_tar_parent(use_rel, parent, sizeof parent);
+            if (parent[0]) tl_tar_mkdirs_under(dest_dir, parent, 0755);
+            unlink(full);
+            int fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, ((mode_t)mode & 0777) | 0600);
+            if (fd < 0) {
+                if (fseeko(cpio, (off_t)(filesize + data_pad), SEEK_CUR) != 0) { rc = -1; break; }
+                continue;
+            }
+            uint64_t rem = filesize;
+            while (rem > 0) {
+                size_t chunk = rem > 256 * 1024 ? 256 * 1024 : (size_t)rem;
+                size_t got = fread(buf, 1, chunk, cpio);
+                if (got == 0) { rc = -1; break; }
+                if (tl_tar_write_all(fd, buf, got) != 0) { rc = -1; break; }
+                rem -= got;
+            }
+            fchmod(fd, ((mode_t)mode & 0777) | 0600);
+            close(fd);
+            if (rc != 0) break;
+            if (data_pad) fseeko(cpio, (off_t)data_pad, SEEK_CUR);
+            (*out_entries)++;
+        } else {
+            if (filesize + data_pad > 0) fseeko(cpio, (off_t)(filesize + data_pad), SEEK_CUR);
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+static int pkg_decode_payload_to_cpio(FILE *pkg, uint64_t offset, uint64_t length, FILE *cpio_out, char *err, size_t errlen) {
+    if (fseeko(pkg, (off_t)offset, SEEK_SET) != 0) return -1;
+    unsigned char magic[4] = {0};
+    if (length < 4 || fread(magic, 1, 4, pkg) < 4) return -1;
+
+    if (memcmp(magic, "pbzx", 4) == 0) {
+        unsigned char flags_buf[8];
+        if (length < 12 || fread(flags_buf, 1, 8, pkg) < 8) return -1;
+        uint64_t consumed = 12;
+        uint8_t *outbuf = malloc(256 * 1024);
+        if (!outbuf) return -1;
+        int rc = 0;
+        while (consumed + 16 <= length) {
+            unsigned char chdr[16];
+            if (fread(chdr, 1, 16, pkg) < 16) { rc = -1; break; }
+            consumed += 16;
+            uint64_t uncomp_sz = pkg_be64(chdr);
+            uint64_t comp_sz = pkg_be64(chdr + 8);
+            if (comp_sz == 0 || consumed + comp_sz > length) break;
+            uint8_t *inbuf = malloc((size_t)comp_sz);
+            if (!inbuf) { rc = -1; break; }
+            if (fread(inbuf, 1, (size_t)comp_sz, pkg) < (size_t)comp_sz) { free(inbuf); rc = -1; break; }
+            consumed += comp_sz;
+            if (comp_sz == uncomp_sz && !(comp_sz >= 6 && inbuf[0] == 0xfd && inbuf[1] == '7' && inbuf[2] == 'z' && inbuf[3] == 'X' && inbuf[4] == 'Z')) {
+                if (fwrite(inbuf, 1, (size_t)comp_sz, cpio_out) < (size_t)comp_sz) rc = -1;
+            } else {
+                compression_stream st;
+                memset(&st, 0, sizeof st);
+                if (compression_stream_init(&st, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) != COMPRESSION_STATUS_OK) {
+                    free(inbuf); rc = -1; break;
+                }
+                st.src_ptr = inbuf;
+                st.src_size = (size_t)comp_sz;
+                for (;;) {
+                    st.dst_ptr = outbuf;
+                    st.dst_size = 256 * 1024;
+                    compression_status cs = compression_stream_process(&st, COMPRESSION_STREAM_FINALIZE);
+                    size_t produced = (256 * 1024) - st.dst_size;
+                    if (produced > 0 && fwrite(outbuf, 1, produced, cpio_out) < produced) { rc = -1; break; }
+                    if (cs == COMPRESSION_STATUS_END) break;
+                    if (cs == COMPRESSION_STATUS_ERROR) { rc = -1; break; }
+                    if (produced == 0 && st.src_size == 0) break;
+                }
+                compression_stream_destroy(&st);
+            }
+            free(inbuf);
+            if (rc != 0) break;
+        }
+        free(outbuf);
+        if (rc != 0) tl_tar_set_err(err, errlen, "failed to decompress pbzx pkg payload");
+        return rc;
+    }
+
+    if (magic[0] == 0x1f && magic[1] == 0x8b) {
+        if (fseeko(pkg, (off_t)offset, SEEK_SET) != 0) return -1;
+        z_stream zs;
+        memset(&zs, 0, sizeof zs);
+        if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) return -1;
+        uint8_t *inbuf = malloc(65536), *outbuf = malloc(256 * 1024);
+        if (!inbuf || !outbuf) { free(inbuf); free(outbuf); inflateEnd(&zs); return -1; }
+        uint64_t rem = length;
+        int rc = 0;
+        while (rem > 0) {
+            size_t chunk = rem > 65536 ? 65536 : (size_t)rem;
+            size_t got = fread(inbuf, 1, chunk, pkg);
+            if (got == 0) { rc = -1; break; }
+            rem -= got;
+            zs.next_in = inbuf;
+            zs.avail_in = (uInt)got;
+            while (zs.avail_in > 0) {
+                zs.next_out = outbuf;
+                zs.avail_out = 256 * 1024;
+                int zrc = inflate(&zs, Z_NO_FLUSH);
+                size_t produced = (256 * 1024) - zs.avail_out;
+                if (produced > 0 && fwrite(outbuf, 1, produced, cpio_out) < produced) { rc = -1; break; }
+                if (zrc == Z_STREAM_END) { rem = 0; break; }
+                if (zrc != Z_OK) { rc = -1; break; }
+            }
+            if (rc != 0) break;
+        }
+        free(inbuf);
+        free(outbuf);
+        inflateEnd(&zs);
+        if (rc != 0) tl_tar_set_err(err, errlen, "failed to decompress gzip pkg payload");
+        return rc;
+    }
+
+    tl_tar_set_err(err, errlen, "unsupported pkg payload compression");
+    return -1;
+}
+
+static int pkg_xml_extract_u64(const char *start, const char *end, const char *open_tag, uint64_t *out) {
+    const char *p = strstr(start, open_tag);
+    if (!p || p >= end) return 0;
+    p += strlen(open_tag);
+    char *ep = NULL;
+    unsigned long long v = strtoull(p, &ep, 10);
+    if (!ep || ep == p) return 0;
+    *out = (uint64_t)v;
+    return 1;
+}
+
+int henge_tl_import_pkg(const char *pkg_path, const char *dest_dir, char *err, size_t errlen) {
+    if (!pkg_path || !dest_dir) {
+        tl_tar_set_err(err, errlen, "invalid pkg arguments");
+        return -1;
+    }
+    struct stat st;
+    if (stat(pkg_path, &st) != 0) {
+        tl_tar_set_err(err, errlen, "cannot stat %s: %s", pkg_path, strerror(errno));
+        return -1;
+    }
+    __atomic_store_n(&g_tl_tar_total, (unsigned long long)st.st_size, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tl_tar_done, 0, __ATOMIC_RELAXED);
+
+    FILE *fp = fopen(pkg_path, "rb");
+    if (!fp) {
+        tl_tar_set_err(err, errlen, "cannot open %s: %s", pkg_path, strerror(errno));
+        return -1;
+    }
+    uint8_t xhdr[28];
+    if (fread(xhdr, 1, 28, fp) < 28 || memcmp(xhdr, "xar!", 4) != 0) {
+        fclose(fp);
+        tl_tar_set_err(err, errlen, "not a valid macOS .pkg (XAR) installer");
+        return -1;
+    }
+    uint16_t hdr_size = pkg_be16(xhdr + 4);
+    uint64_t toc_comp = pkg_be64(xhdr + 8);
+    uint64_t toc_uncomp = pkg_be64(xhdr + 16);
+    if (hdr_size < 28 || toc_comp == 0 || toc_uncomp == 0 || toc_uncomp > (32ull << 20)) {
+        fclose(fp);
+        tl_tar_set_err(err, errlen, "invalid .pkg table of contents");
+        return -1;
+    }
+    uint8_t *zbuf = malloc((size_t)toc_comp);
+    char *toc = malloc((size_t)toc_uncomp + 1);
+    if (!zbuf || !toc) {
+        free(zbuf); free(toc); fclose(fp);
+        tl_tar_set_err(err, errlen, "out of memory reading .pkg TOC");
+        return -1;
+    }
+    if (fseeko(fp, (off_t)hdr_size, SEEK_SET) != 0 || fread(zbuf, 1, (size_t)toc_comp, fp) < (size_t)toc_comp) {
+        free(zbuf); free(toc); fclose(fp);
+        tl_tar_set_err(err, errlen, "truncated .pkg table of contents");
+        return -1;
+    }
+    uLongf ulen = (uLongf)toc_uncomp;
+    if (uncompress((Bytef *)toc, &ulen, zbuf, (uLong)toc_comp) != Z_OK) {
+        free(zbuf); free(toc); fclose(fp);
+        tl_tar_set_err(err, errlen, "cannot inflate .pkg table of contents");
+        return -1;
+    }
+    toc[ulen] = '\0';
+    free(zbuf);
+
+    uint64_t heap_start = (uint64_t)hdr_size + toc_comp;
+    int total_entries = 0, payloads_found = 0;
+    const char *scan = toc;
+    while ((scan = strstr(scan, "<name>Payload</name>")) != NULL) {
+        const char *file_end = strstr(scan, "</file>");
+        if (!file_end) break;
+        const char *data_tag = strstr(scan, "<data>");
+        if (data_tag && data_tag < file_end) {
+            uint64_t off = 0, len = 0;
+            if (pkg_xml_extract_u64(data_tag, file_end, "<offset>", &off) &&
+                pkg_xml_extract_u64(data_tag, file_end, "<length>", &len) && len > 0) {
+                payloads_found++;
+                char tmp_path[PATH_MAX];
+                snprintf(tmp_path, sizeof tmp_path, "%s/.macrunner_pkg_%d.cpio", dest_dir, payloads_found);
+                FILE *cpio_tmp = fopen(tmp_path, "w+b");
+                if (cpio_tmp) {
+                    if (pkg_decode_payload_to_cpio(fp, heap_start + off, len, cpio_tmp, err, errlen) == 0) {
+                        fflush(cpio_tmp);
+                        rewind(cpio_tmp);
+                        pkg_extract_cpio_file(cpio_tmp, dest_dir, &total_entries, err, errlen);
+                    }
+                    fclose(cpio_tmp);
+                    unlink(tmp_path);
+                }
+                __atomic_store_n(&g_tl_tar_done, (unsigned long long)(heap_start + off + len), __ATOMIC_RELAXED);
+            }
+        }
+        scan = file_end + 7;
+    }
+
+    free(toc);
+    fclose(fp);
+    if (payloads_found == 0) {
+        tl_tar_set_err(err, errlen, "no Payload found inside .pkg installer");
+        return -1;
+    }
+    __atomic_store_n(&g_tl_tar_done, (unsigned long long)st.st_size, __ATOMIC_RELAXED);
+    return total_entries > 0 ? total_entries : 1;
+}
+
+/* ---- On-device Mach-O compatibility inspector ---- */
+#include <dlfcn.h>
+
+static int compat_is_shimmed_lib(const char *name) {
+    static const char *const shimmed[] = {
+        "/AppKit.framework/", "/Cocoa.framework/", "/Carbon.framework/",
+        "/ApplicationServices.framework/", "/HIToolbox.framework/", "/CoreAudio.framework/",
+        "/OpenGL.framework/", "/IOKit.framework/", "/DiskArbitration.framework/",
+        "/SystemConfiguration.framework/", "/ServiceManagement.framework/", "/ScriptingBridge.framework/",
+        "/CoreWLAN.framework/", "/CoreMediaIO.framework/", "/PrintCore.framework/",
+    };
+    for (size_t i = 0; i < sizeof shimmed / sizeof *shimmed; i++) {
+        if (strstr(name, shimmed[i])) return 1;
+    }
+    return 0;
+}
+
+static void compat_append_missing(char *buf, size_t sz, const char *install_name) {
+    const char *base = strrchr(install_name, '/');
+    const char *label = base ? base + 1 : install_name;
+    if (strstr(buf, label)) return;
+    size_t cur = strlen(buf);
+    if (cur + strlen(label) + 3 >= sz) return;
+    if (cur > 0) strlcat(buf, ", ", sz);
+    strlcat(buf, label, sz);
+}
+
+int henge_tl_inspect_compat(const char *path, HengeTlCompatReport *out, char *err, size_t errlen) {
+    if (!path || !out) return -1;
+    memset(out, 0, sizeof *out);
+
+    HengeTlInfo info;
+    if (henge_tl_info(path, &info, err, errlen) != 0) return -1;
+    const char *exe = info.executable[0] ? info.executable : path;
+
+    FILE *fp = fopen(exe, "rb");
+    if (!fp) {
+        if (err && errlen) snprintf(err, errlen, "cannot open %s", exe);
+        return -1;
+    }
+    uint8_t head[4096];
+    size_t got = fread(head, 1, sizeof head, fp);
+    if (got < sizeof(struct mach_header_64)) {
+        fclose(fp);
+        if (err && errlen) snprintf(err, errlen, "file too small to be Mach-O");
+        return -1;
+    }
+
+    uint64_t slice_off = 0;
+    uint32_t magic = *(const uint32_t *)head;
+    if (magic == FAT_CIGAM || magic == FAT_MAGIC) {
+        int swap = (magic == FAT_CIGAM);
+        const struct fat_header *fh = (const void *)head;
+        uint32_t n = swap ? OSSwapInt32(fh->nfat_arch) : fh->nfat_arch;
+        if (n > 32) n = 32;
+        const struct fat_arch *fa = (const void *)(fh + 1);
+        uint64_t arm64e_off = 0;
+        int found_arm64 = 0;
+        for (uint32_t i = 0; i < n && (const uint8_t *)(fa + i + 1) <= head + got; i++) {
+            uint32_t cpu = swap ? OSSwapInt32(fa[i].cputype) : fa[i].cputype;
+            uint32_t sub = swap ? OSSwapInt32(fa[i].cpusubtype) : fa[i].cpusubtype;
+            uint32_t off = swap ? OSSwapInt32(fa[i].offset) : fa[i].offset;
+            if (cpu == CPU_TYPE_X86_64) out->has_x86_64 = 1;
+            else if (cpu == CPU_TYPE_ARM64) {
+                if ((sub & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) {
+                    out->has_arm64e = 1;
+                    if (!arm64e_off) arm64e_off = off;
+                } else {
+                    out->has_arm64 = 1;
+                    if (!found_arm64) { slice_off = off; found_arm64 = 1; }
+                }
+            }
+        }
+        if (!found_arm64 && out->has_arm64e) slice_off = arm64e_off;
+    } else if (magic == MH_MAGIC_64) {
+        const struct mach_header_64 *mh = (const void *)head;
+        if (mh->cputype == CPU_TYPE_X86_64) out->has_x86_64 = 1;
+        else if (mh->cputype == CPU_TYPE_ARM64) {
+            if ((mh->cpusubtype & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) out->has_arm64e = 1;
+            else out->has_arm64 = 1;
+        }
+    }
+
+    if (!out->has_arm64 && !out->has_arm64e) {
+        fclose(fp);
+        out->score = 0;
+        snprintf(out->summary, sizeof out->summary, "Intel x86-64 only — no ARM64 slice available.");
+        return 0;
+    }
+
+    struct mach_header_64 mh;
+    if (fseeko(fp, (off_t)slice_off, SEEK_SET) != 0 || fread(&mh, 1, sizeof mh, fp) < sizeof mh || mh.magic != MH_MAGIC_64) {
+        fclose(fp);
+        return -1;
+    }
+    uint8_t *cmds = malloc(mh.sizeofcmds);
+    if (!cmds) { fclose(fp); return -1; }
+    if (fread(cmds, 1, mh.sizeofcmds, fp) < mh.sizeofcmds) {
+        free(cmds); fclose(fp); return -1;
+    }
+    fclose(fp);
+
+    const uint8_t *p = cmds, *end = cmds + mh.sizeofcmds;
+    for (uint32_t i = 0; i < mh.ncmds && p + sizeof(struct load_command) <= end; i++) {
+        const struct load_command *lc = (const void *)p;
+        if (lc->cmdsize < sizeof(struct load_command) || p + lc->cmdsize > end) break;
+        if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB || lc->cmd == LC_REEXPORT_DYLIB || lc->cmd == LC_LOAD_UPWARD_DYLIB) {
+            const struct dylib_command *dc = (const void *)lc;
+            if (dc->dylib.name.offset < lc->cmdsize) {
+                const char *name = (const char *)lc + dc->dylib.name.offset;
+                out->total_dylibs++;
+                if (strstr(name, "/AppKit.framework/") || strstr(name, "/Cocoa.framework/")) out->uses_appkit = 1;
+                if (strstr(name, "/Metal.framework/")) out->uses_metal = 1;
+                if (strstr(name, "/OpenGL.framework/")) out->uses_opengl = 1;
+                if (strstr(name, "/CoreAudio.framework/")) out->uses_coreaudio = 1;
+                if (strstr(name, "libswift")) out->uses_swift = 1;
+
+                if (name[0] == '@') {
+                    out->bundled_dylibs++;
+                } else if (compat_is_shimmed_lib(name)) {
+                    out->shimmed_dylibs++;
+                } else {
+                    char mapped[PATH_MAX];
+                    const char *ios_path = tl_ios_map_install_name(name, mapped, sizeof mapped);
+                    void *h = ios_path ? dlopen(ios_path, RTLD_LAZY | RTLD_NOLOAD) : NULL;
+                    if (!h && ios_path) h = dlopen(ios_path, RTLD_LAZY);
+                    if (h) {
+                        out->ios_native_dylibs++;
+                    } else if (lc->cmd != LC_LOAD_WEAK_DYLIB) {
+                        out->missing_dylibs++;
+                        compat_append_missing(out->missing_list, sizeof out->missing_list, name);
+                    }
+                }
+            }
+        }
+        p += lc->cmdsize;
+    }
+    free(cmds);
+
+    if (out->missing_dylibs == 0 && !out->uses_appkit) {
+        out->score = 3;
+        snprintf(out->summary, sizeof out->summary, "Native ARM64 Ready (%d iOS libs, %d bundled%s)",
+                 out->ios_native_dylibs, out->bundled_dylibs, out->has_arm64e && !out->has_arm64 ? ", arm64e PAC-stripped" : "");
+    } else if (out->missing_dylibs == 0) {
+        out->score = 2;
+        snprintf(out->summary, sizeof out->summary, "Shimmed AppKit Ready (%d iOS libs, %d shimmed%s)",
+                 out->ios_native_dylibs, out->shimmed_dylibs, out->has_arm64e && !out->has_arm64 ? ", arm64e PAC-stripped" : "");
+    } else {
+        out->score = 1;
+        snprintf(out->summary, sizeof out->summary, "Experimental (%d missing macOS libs: %s)",
+                 out->missing_dylibs, out->missing_list[0] ? out->missing_list : "unknown");
+    }
+    return 0;
+}
+
