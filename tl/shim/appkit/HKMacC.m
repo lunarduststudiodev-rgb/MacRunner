@@ -1044,45 +1044,222 @@ HK_FN(OSStatus, CMIOObjectGetPropertyData, (uint32_t object, const void *address
     return kHKUnsupportedOperation;
 }
 
-/* ================================================================ Security: no keychain, no authorization */
+/* ================================================================ Security: persistent macOS Keychain shim */
 
 #define SEC_OUT(p) \
     do { \
         if (p) *(p) = NULL; \
     } while (0)
-HK_FN(OSStatus, SecKeychainFindGenericPassword, (CFTypeRef keychains, uint32_t serviceLength, const char *service,
-                                                 uint32_t accountLength, const char *account, uint32_t *passwordLength,
-                                                 void **passwordData, void **item)) {
-    if (passwordLength) *passwordLength = 0;
-    SEC_OUT(passwordData);
-    SEC_OUT(item);
-    return kHKErrSecItemNotFound;
+
+enum {
+    kHKErrSecDuplicateItem = -25299,
+};
+
+static NSString *hk_keychain_path(void) {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *dir = docs.firstObject ?: NSTemporaryDirectory();
+    return [dir stringByAppendingPathComponent:@"MacRunnerKeychain.plist"];
 }
+
+static NSMutableDictionary<NSString *, NSData *> *hk_keychain_store(void) {
+    static NSMutableDictionary<NSString *, NSData *> *store = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSDictionary *loaded = [NSDictionary dictionaryWithContentsOfFile:hk_keychain_path()];
+        store = loaded ? [loaded mutableCopy] : [NSMutableDictionary new];
+    });
+    return store;
+}
+
+static void hk_keychain_save(void) {
+    NSMutableDictionary<NSString *, NSData *> *store = hk_keychain_store();
+    [store writeToFile:hk_keychain_path() atomically:YES];
+}
+
+static NSString *hk_keychain_key(uint32_t serviceLen, const char *service, uint32_t accountLen, const char *account) {
+    NSString *s = (service && serviceLen) ? [[NSString alloc] initWithBytes:service length:serviceLen encoding:NSUTF8StringEncoding] : @"";
+    NSString *a = (account && accountLen) ? [[NSString alloc] initWithBytes:account length:accountLen encoding:NSUTF8StringEncoding] : @"";
+    return [NSString stringWithFormat:@"%@\x1f%@", s ?: @"", a ?: @""];
+}
+
+static CFTypeRef hk_keychain_default_ref(void) {
+    return CFStringCreateCopy(NULL, CFSTR("MacRunnerDefaultKeychain"));
+}
+
 HK_FN(OSStatus, SecKeychainCopyDefault, (void **keychain)) {
-    SEC_OUT(keychain);
-    return kHKErrSecUnimplemented;
+    if (keychain) *keychain = (void *)hk_keychain_default_ref();
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainCopyDomainDefault, (uint32_t domain, void **keychain)) {
+    (void)domain;
+    if (keychain) *keychain = (void *)hk_keychain_default_ref();
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainCopySearchList, (CFArrayRef *searchList)) {
+    if (searchList) {
+        CFTypeRef kc = hk_keychain_default_ref();
+        *searchList = CFArrayCreate(NULL, &kc, 1, &kCFTypeArrayCallBacks);
+        CFRelease(kc);
+    }
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainCopyDomainSearchList, (uint32_t domain, CFArrayRef *searchList)) {
+    (void)domain;
+    return hk_SecKeychainCopySearchList(searchList);
+}
+HK_FN(OSStatus, SecKeychainOpen, (const char *pathName, void **keychain)) {
+    (void)pathName;
+    if (keychain) *keychain = (void *)hk_keychain_default_ref();
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainCreate, (const char *pathName, uint32_t passwordLength, const void *password,
+                                    Boolean promptUser, void *initialAccess, void **keychain)) {
+    (void)pathName; (void)passwordLength; (void)password; (void)promptUser; (void)initialAccess;
+    if (keychain) *keychain = (void *)hk_keychain_default_ref();
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainUnlock, (void *keychain, uint32_t passwordLength, const void *password, Boolean usePassword)) {
+    (void)keychain; (void)passwordLength; (void)password; (void)usePassword;
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainLock, (void *keychain)) {
+    (void)keychain;
+    return 0;
 }
 HK_FN(OSStatus, SecKeychainGetStatus, (void *keychain, uint32_t *status)) {
-    if (status) *status = 0;
-    return kHKErrSecUnimplemented;
+    (void)keychain;
+    if (status) *status = 0x7; /* unlocked | readable | writable */
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainGetPath, (void *keychain, uint32_t *ioPathLength, char *pathName)) {
+    (void)keychain;
+    const char *p = "/Library/Keychains/login.keychain-db";
+    uint32_t len = (uint32_t)strlen(p);
+    if (pathName && ioPathLength && *ioPathLength > 0) {
+        uint32_t copy = len < (*ioPathLength - 1) ? len : (*ioPathLength - 1);
+        memcpy(pathName, p, copy);
+        pathName[copy] = '\0';
+        *ioPathLength = copy;
+    } else if (ioPathLength) {
+        *ioPathLength = len;
+    }
+    return 0;
 }
 HK_FN(OSStatus, SecKeychainGetUserInteractionAllowed, (Boolean *state)) {
     if (state) *state = true;
     return 0;
 }
-HK_FN(OSStatus, SecKeychainSetUserInteractionAllowed, (Boolean state)) { return 0; }
-HK_FN(OSStatus, SecKeychainAddCallback, (void *callback, uint32_t mask, void *context)) { return kHKErrSecUnimplemented; }
+HK_FN(OSStatus, SecKeychainSetUserInteractionAllowed, (Boolean state)) { (void)state; return 0; }
+HK_FN(OSStatus, SecKeychainAddCallback, (void *callback, uint32_t mask, void *context)) {
+    (void)callback; (void)mask; (void)context;
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainFindGenericPassword, (CFTypeRef keychains, uint32_t serviceLength, const char *service,
+                                                 uint32_t accountLength, const char *account, uint32_t *passwordLength,
+                                                 void **passwordData, void **item)) {
+    (void)keychains;
+    if (passwordLength) *passwordLength = 0;
+    SEC_OUT(passwordData);
+    SEC_OUT(item);
+    NSString *key = hk_keychain_key(serviceLength, service, accountLength, account);
+    NSData *data = nil;
+    @synchronized(hk_keychain_store()) {
+        data = hk_keychain_store()[key];
+    }
+    if (!data) return kHKErrSecItemNotFound;
+    if (passwordData) {
+        void *buf = malloc(data.length > 0 ? data.length : 1);
+        if (!buf) return -108; /* memFullErr */
+        if (data.length > 0) memcpy(buf, data.bytes, data.length);
+        *passwordData = buf;
+    }
+    if (passwordLength) *passwordLength = (uint32_t)data.length;
+    if (item) *item = (void *)CFBridgingRetain([key copy]);
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainAddGenericPassword, (void *keychain, uint32_t serviceLength, const char *service,
+                                                uint32_t accountLength, const char *account, uint32_t passwordLength,
+                                                const void *passwordData, void **item)) {
+    (void)keychain;
+    SEC_OUT(item);
+    NSString *key = hk_keychain_key(serviceLength, service, accountLength, account);
+    NSData *data = (passwordData && passwordLength) ? [NSData dataWithBytes:passwordData length:passwordLength] : [NSData data];
+    @synchronized(hk_keychain_store()) {
+        if (hk_keychain_store()[key] != nil) return kHKErrSecDuplicateItem;
+        hk_keychain_store()[key] = data;
+        hk_keychain_save();
+    }
+    if (item) *item = (void *)CFBridgingRetain([key copy]);
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainFindInternetPassword, (CFTypeRef keychains, uint32_t serverNameLength, const char *serverName,
+                                                  uint32_t securityDomainLength, const char *securityDomain,
+                                                  uint32_t accountNameLength, const char *accountName,
+                                                  uint32_t pathLength, const char *path, uint16_t port,
+                                                  uint32_t protocol, uint32_t authType, uint32_t *passwordLength,
+                                                  void **passwordData, void **item)) {
+    (void)securityDomainLength; (void)securityDomain; (void)pathLength; (void)path; (void)port; (void)protocol; (void)authType;
+    return hk_SecKeychainFindGenericPassword(keychains, serverNameLength, serverName, accountNameLength, accountName,
+                                             passwordLength, passwordData, item);
+}
+HK_FN(OSStatus, SecKeychainAddInternetPassword, (void *keychain, uint32_t serverNameLength, const char *serverName,
+                                                 uint32_t securityDomainLength, const char *securityDomain,
+                                                 uint32_t accountNameLength, const char *accountName,
+                                                 uint32_t pathLength, const char *path, uint16_t port,
+                                                 uint32_t protocol, uint32_t authType, uint32_t passwordLength,
+                                                 const void *passwordData, void **item)) {
+    (void)securityDomainLength; (void)securityDomain; (void)pathLength; (void)path; (void)port; (void)protocol; (void)authType;
+    return hk_SecKeychainAddGenericPassword(keychain, serverNameLength, serverName, accountNameLength, accountName,
+                                            passwordLength, passwordData, item);
+}
 HK_FN(OSStatus, SecKeychainItemCopyKeychain, (void *item, void **keychain)) {
-    SEC_OUT(keychain);
-    return kHKErrSecUnimplemented;
+    (void)item;
+    if (keychain) *keychain = (void *)hk_keychain_default_ref();
+    return 0;
 }
 HK_FN(OSStatus, SecKeychainItemCreateFromContent, (uint32_t itemClass, void *attributes, uint32_t length, const void *data,
                                                    void *keychain, void *access, void **item)) {
+    (void)itemClass; (void)attributes; (void)length; (void)data; (void)keychain; (void)access;
     SEC_OUT(item);
     return kHKErrSecUnimplemented;
 }
-HK_FN(OSStatus, SecKeychainItemDelete, (void *item)) { return kHKErrSecUnimplemented; }
-HK_FN(OSStatus, SecKeychainItemFreeContent, (void *attributes, void *data)) { return 0; }
+HK_FN(OSStatus, SecKeychainItemModifyAttributesAndData, (void *item, const void *attrList, uint32_t length, const void *data)) {
+    (void)attrList;
+    if (!item) return kHKErrSecItemNotFound;
+    id obj = (__bridge id)item;
+    if (![obj isKindOfClass:[NSString class]]) return kHKErrSecItemNotFound;
+    NSString *key = (NSString *)obj;
+    NSData *val = (data && length) ? [NSData dataWithBytes:data length:length] : [NSData data];
+    @synchronized(hk_keychain_store()) {
+        hk_keychain_store()[key] = val;
+        hk_keychain_save();
+    }
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainItemModifyContent, (void *item, const void *attrList, uint32_t length, const void *data)) {
+    return hk_SecKeychainItemModifyAttributesAndData(item, attrList, length, data);
+}
+HK_FN(OSStatus, SecKeychainItemDelete, (void *item)) {
+    if (!item) return kHKErrSecItemNotFound;
+    id obj = (__bridge id)item;
+    if (![obj isKindOfClass:[NSString class]]) return kHKErrSecItemNotFound;
+    NSString *key = (NSString *)obj;
+    @synchronized(hk_keychain_store()) {
+        [hk_keychain_store() removeObjectForKey:key];
+        hk_keychain_save();
+    }
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainItemFreeContent, (void *attributes, void *data)) {
+    (void)attributes;
+    free(data);
+    return 0;
+}
+HK_FN(OSStatus, SecKeychainItemFreeAttributesAndData, (void *attributes, void *data)) {
+    (void)attributes;
+    free(data);
+    return 0;
+}
 HK_FN(OSStatus, SecAccessCreate, (CFStringRef descriptor, CFArrayRef trusted, void **access)) {
     SEC_OUT(access);
     return kHKErrSecUnimplemented;
