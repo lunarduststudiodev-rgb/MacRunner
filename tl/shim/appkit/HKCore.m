@@ -919,7 +919,6 @@ static void restack(void) {
         if (![out containsObject:w]) [out addObject:w];
     [g_windows setArray:out];
 }
-- (BOOL)isMovable { return YES; }
 - (void)setMovable:(BOOL)flag { (void)flag; }
 - (void)hk_show {
     BOOL was = _visible;
