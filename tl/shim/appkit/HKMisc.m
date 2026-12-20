@@ -2395,3 +2395,68 @@ static BOOL g_customize_touch_bar_item;
 }
 - (void)performClose:(id)sender { [self close]; }
 @end
+
+/* Register standard AppKit Objective-C protocols so Rust/Tauri (tao, winit)
+ * and other macOS apps calling objc_getProtocol("NSTextInputClient") etc.
+ * receive valid Protocol objects instead of NULL. */
+@protocol NSTextInputClient <NSObject>
+@optional
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange;
+- (void)doCommandBySelector:(SEL)selector;
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange;
+- (void)unmarkText;
+- (NSRange)selectedRange;
+- (NSRange)markedRange;
+- (BOOL)hasMarkedText;
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange;
+- (NSArray<NSString *> *)validAttributesForMarkedText;
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange;
+- (NSUInteger)characterIndexForPoint:(NSPoint)point;
+@end
+
+@protocol NSWindowDelegate <NSObject>
+@end
+
+@protocol NSApplicationDelegate <NSObject>
+@end
+
+@protocol NSDraggingDestination <NSObject>
+@end
+
+@protocol NSMenuDelegate <NSObject>
+@end
+
+@protocol NSUserInterfaceValidations <NSObject>
+@end
+
+@protocol NSOpenSavePanelDelegate <NSObject>
+@end
+
+@protocol NSToolbarDelegate <NSObject>
+@end
+
+@interface HKAppKitProtocolAnchor : NSObject <
+    NSTextInputClient,
+    NSWindowDelegate,
+    NSApplicationDelegate,
+    NSDraggingDestination,
+    NSMenuDelegate,
+    NSUserInterfaceValidations,
+    NSOpenSavePanelDelegate,
+    NSToolbarDelegate
+>
+@end
+
+@implementation HKAppKitProtocolAnchor
++ (void)load {
+    (void)@protocol(NSTextInputClient);
+    (void)@protocol(NSWindowDelegate);
+    (void)@protocol(NSApplicationDelegate);
+    (void)@protocol(NSDraggingDestination);
+    (void)@protocol(NSMenuDelegate);
+    (void)@protocol(NSUserInterfaceValidations);
+    (void)@protocol(NSOpenSavePanelDelegate);
+    (void)@protocol(NSToolbarDelegate);
+}
+@end
+

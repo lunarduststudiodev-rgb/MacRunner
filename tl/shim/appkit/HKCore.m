@@ -651,6 +651,24 @@ static SEL delegate_selector(NSString *note, NSString *prefix) {
 
 + (void)load { hk_add_fallback(self); }
 
+static BOOL g_allows_auto_tabbing = NO;
++ (BOOL)allowsAutomaticWindowTabbing { return g_allows_auto_tabbing; }
++ (void)setAllowsAutomaticWindowTabbing:(BOOL)flag { g_allows_auto_tabbing = flag; }
+
+- (BOOL)titlebarAppearsTransparent {
+    return [objc_getAssociatedObject(self, @selector(titlebarAppearsTransparent)) boolValue];
+}
+- (void)setTitlebarAppearsTransparent:(BOOL)flag {
+    objc_setAssociatedObject(self, @selector(titlebarAppearsTransparent), @(flag), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+- (NSInteger)titleVisibility {
+    return [objc_getAssociatedObject(self, @selector(titleVisibility)) integerValue];
+}
+- (void)setTitleVisibility:(NSInteger)visibility {
+    objc_setAssociatedObject(self, @selector(titleVisibility), @(visibility), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 - (instancetype)init { return [self initWithContentRect:NSMakeRect(0, 0, 400, 300) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO]; }
 
 - (instancetype)initWithContentRect:(NSRect)rect styleMask:(NSWindowStyleMask)style backing:(NSBackingStoreType)backing defer:(BOOL)defer screen:(NSScreen *)screen {
