@@ -2751,6 +2751,283 @@ static BOOL g_customize_touch_bar_item;
 - (NSPoint)hk_toWindow:(NSPoint)p { return p; }
 - (NSPoint)hk_fromWindow:(NSPoint)p { return p; }
 @end
+
+/* ---- macOS-only Foundation singletons & classes (used by Rust objc2-foundation / Electron / AppKit apps) ---- */
+
+@interface NSAppleEventDescriptor : HKShimObject
++ (instancetype)nullDescriptor;
++ (instancetype)descriptorWithString:(NSString *)string;
++ (instancetype)descriptorWithInt32:(int32_t)signedInt;
++ (instancetype)descriptorWithBoolean:(Boolean)boolean;
++ (instancetype)descriptorWithDescriptorType:(uint32_t)descriptorType data:(NSData *)data;
++ (instancetype)descriptorWithDescriptorType:(uint32_t)descriptorType bytes:(const void *)bytes length:(NSUInteger)byteCount;
++ (instancetype)listDescriptor;
++ (instancetype)recordDescriptor;
+@property(readonly) uint32_t descriptorType;
+@property(readonly, copy) NSData *data;
+@property(readonly, copy) NSString *stringValue;
+@property(readonly) int32_t int32Value;
+@property(readonly) Boolean booleanValue;
+@property(readonly) NSInteger numberOfItems;
+- (NSAppleEventDescriptor *)paramDescriptorForKeyword:(uint32_t)keyword;
+- (NSAppleEventDescriptor *)descriptorForKeyword:(uint32_t)keyword;
+- (NSAppleEventDescriptor *)descriptorAtIndex:(NSInteger)index;
+@end
+
+@implementation NSAppleEventDescriptor {
+    uint32_t _type;
+    NSData *_data;
+    NSString *_str;
+    int32_t _intVal;
+    Boolean _boolVal;
+    NSMutableArray<NSAppleEventDescriptor *> *_items;
+    NSMutableDictionary<NSNumber *, NSAppleEventDescriptor *> *_keywords;
+}
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _type = 'null';
+        _items = [NSMutableArray array];
+        _keywords = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
++ (instancetype)nullDescriptor { return [[self alloc] init]; }
++ (instancetype)descriptorWithString:(NSString *)string {
+    NSAppleEventDescriptor *d = [[self alloc] init];
+    d->_type = 'utxt';
+    d->_str = [string copy];
+    d->_data = [string dataUsingEncoding:NSUTF8StringEncoding];
+    return d;
+}
++ (instancetype)descriptorWithInt32:(int32_t)signedInt {
+    NSAppleEventDescriptor *d = [[self alloc] init];
+    d->_type = 'long';
+    d->_intVal = signedInt;
+    d->_data = [NSData dataWithBytes:&signedInt length:sizeof(signedInt)];
+    return d;
+}
++ (instancetype)descriptorWithBoolean:(Boolean)boolean {
+    NSAppleEventDescriptor *d = [[self alloc] init];
+    d->_type = 'bool';
+    d->_boolVal = boolean;
+    return d;
+}
++ (instancetype)descriptorWithDescriptorType:(uint32_t)descriptorType data:(NSData *)data {
+    NSAppleEventDescriptor *d = [[self alloc] init];
+    d->_type = descriptorType;
+    d->_data = [data copy];
+    return d;
+}
++ (instancetype)descriptorWithDescriptorType:(uint32_t)descriptorType bytes:(const void *)bytes length:(NSUInteger)byteCount {
+    return [self descriptorWithDescriptorType:descriptorType
+                                         data:(bytes && byteCount ? [NSData dataWithBytes:bytes length:byteCount] : [NSData data])];
+}
++ (instancetype)listDescriptor {
+    NSAppleEventDescriptor *d = [[self alloc] init];
+    d->_type = 'list';
+    return d;
+}
++ (instancetype)recordDescriptor {
+    NSAppleEventDescriptor *d = [[self alloc] init];
+    d->_type = 'reco';
+    return d;
+}
+- (uint32_t)descriptorType { return _type; }
+- (NSData *)data { return _data ?: [NSData data]; }
+- (NSString *)stringValue { return _str; }
+- (int32_t)int32Value { return _intVal; }
+- (Boolean)booleanValue { return _boolVal; }
+- (NSInteger)numberOfItems { return (NSInteger)_items.count; }
+- (NSAppleEventDescriptor *)paramDescriptorForKeyword:(uint32_t)keyword { return _keywords[@(keyword)]; }
+- (NSAppleEventDescriptor *)descriptorForKeyword:(uint32_t)keyword { return _keywords[@(keyword)]; }
+- (NSAppleEventDescriptor *)descriptorAtIndex:(NSInteger)index {
+    if (index < 1 || (NSUInteger)index > _items.count) return nil;
+    return _items[(NSUInteger)(index - 1)];
+}
+- (void)setParamDescriptor:(NSAppleEventDescriptor *)descriptor forKeyword:(uint32_t)keyword {
+    if (descriptor) _keywords[@(keyword)] = descriptor;
+}
+- (void)setDescriptor:(NSAppleEventDescriptor *)descriptor forKeyword:(uint32_t)keyword {
+    if (descriptor) _keywords[@(keyword)] = descriptor;
+}
+- (void)insertDescriptor:(NSAppleEventDescriptor *)descriptor atIndex:(NSInteger)index {
+    if (!descriptor) return;
+    if (index <= 0 || (NSUInteger)index > _items.count) [_items addObject:descriptor];
+    else [_items insertObject:descriptor atIndex:(NSUInteger)(index - 1)];
+}
+@end
+
+@interface NSAppleEventManager : HKShimObject
++ (NSAppleEventManager *)sharedAppleEventManager;
+- (void)setEventHandler:(id)handler andSelector:(SEL)handleEventSelector forEventClass:(uint32_t)eventClass andEventID:(uint32_t)eventID;
+- (void)removeEventHandlerForEventClass:(uint32_t)eventClass andEventID:(uint32_t)eventID;
+- (NSAppleEventDescriptor *)currentAppleEvent;
+- (NSAppleEventDescriptor *)currentReplyAppleEvent;
+- (void *)suspendCurrentAppleEvent;
+- (void)resumeWithSuspensionID:(void *)suspensionID;
+@end
+
+@implementation NSAppleEventManager {
+    NSMutableDictionary<NSString *, NSDictionary *> *_handlers;
+}
++ (NSAppleEventManager *)sharedAppleEventManager {
+    static NSAppleEventManager *shared;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        shared = [[NSAppleEventManager alloc] init];
+        shared->_handlers = [NSMutableDictionary dictionary];
+    });
+    return shared;
+}
+- (void)setEventHandler:(id)handler andSelector:(SEL)handleEventSelector forEventClass:(uint32_t)eventClass andEventID:(uint32_t)eventID {
+    if (!handler || !handleEventSelector) return;
+    NSString *key = [NSString stringWithFormat:@"%u:%u", eventClass, eventID];
+    _handlers[key] = @{ @"handler": handler, @"selector": NSStringFromSelector(handleEventSelector) };
+}
+- (void)removeEventHandlerForEventClass:(uint32_t)eventClass andEventID:(uint32_t)eventID {
+    NSString *key = [NSString stringWithFormat:@"%u:%u", eventClass, eventID];
+    [_handlers removeObjectForKey:key];
+}
+- (NSAppleEventDescriptor *)currentAppleEvent { return nil; }
+- (NSAppleEventDescriptor *)currentReplyAppleEvent { return nil; }
+- (void *)suspendCurrentAppleEvent { return NULL; }
+- (void)resumeWithSuspensionID:(void *)suspensionID { (void)suspensionID; }
+@end
+
+@interface NSDistributedNotificationCenter : NSNotificationCenter
++ (NSDistributedNotificationCenter *)defaultCenter;
++ (NSDistributedNotificationCenter *)notificationCenterForType:(NSString *)notificationCenterType;
+- (void)addObserver:(id)observer selector:(SEL)selector name:(NSNotificationName)name object:(NSString *)object suspensionBehavior:(NSUInteger)suspensionBehavior;
+- (void)postNotificationName:(NSNotificationName)name object:(NSString *)object userInfo:(NSDictionary *)userInfo deliverImmediately:(BOOL)deliverImmediately;
+- (void)postNotificationName:(NSNotificationName)name object:(NSString *)object userInfo:(NSDictionary *)userInfo options:(NSUInteger)options;
+@property BOOL suspended;
+@end
+
+@implementation NSDistributedNotificationCenter
++ (NSDistributedNotificationCenter *)defaultCenter {
+    static NSDistributedNotificationCenter *center;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ center = [[NSDistributedNotificationCenter alloc] init]; });
+    return center;
+}
++ (NSDistributedNotificationCenter *)notificationCenterForType:(NSString *)notificationCenterType {
+    (void)notificationCenterType;
+    return [self defaultCenter];
+}
+- (void)addObserver:(id)observer selector:(SEL)selector name:(NSNotificationName)name object:(NSString *)object suspensionBehavior:(NSUInteger)suspensionBehavior {
+    (void)suspensionBehavior;
+    [self addObserver:observer selector:selector name:name object:object];
+}
+- (void)postNotificationName:(NSNotificationName)name object:(NSString *)object userInfo:(NSDictionary *)userInfo deliverImmediately:(BOOL)deliverImmediately {
+    (void)deliverImmediately;
+    [self postNotificationName:name object:object userInfo:userInfo];
+}
+- (void)postNotificationName:(NSNotificationName)name object:(NSString *)object userInfo:(NSDictionary *)userInfo options:(NSUInteger)options {
+    (void)options;
+    [self postNotificationName:name object:object userInfo:userInfo];
+}
+@end
+
+@interface NSUserNotification : HKShimObject
+@property(copy) NSString *title;
+@property(copy) NSString *subtitle;
+@property(copy) NSString *informativeText;
+@property(copy) NSString *identifier;
+@property(copy) NSString *soundName;
+@property(copy) NSDictionary *userInfo;
+@property(copy) NSDate *deliveryDate;
+@end
+
+@implementation NSUserNotification
+@end
+
+@interface NSUserNotificationCenter : HKShimObject
++ (NSUserNotificationCenter *)defaultUserNotificationCenter;
+@property(weak) id delegate;
+@property(copy) NSArray<NSUserNotification *> *scheduledNotifications;
+@property(readonly, copy) NSArray<NSUserNotification *> *deliveredNotifications;
+- (void)deliverNotification:(NSUserNotification *)notification;
+- (void)scheduleNotification:(NSUserNotification *)notification;
+- (void)removeDeliveredNotification:(NSUserNotification *)notification;
+- (void)removeAllDeliveredNotifications;
+@end
+
+@implementation NSUserNotificationCenter {
+    NSMutableArray<NSUserNotification *> *_delivered;
+    NSMutableArray<NSUserNotification *> *_scheduled;
+}
++ (NSUserNotificationCenter *)defaultUserNotificationCenter {
+    static NSUserNotificationCenter *center;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        center = [[NSUserNotificationCenter alloc] init];
+        center->_delivered = [NSMutableArray array];
+        center->_scheduled = [NSMutableArray array];
+    });
+    return center;
+}
+- (NSArray<NSUserNotification *> *)deliveredNotifications { return [_delivered copy]; }
+- (NSArray<NSUserNotification *> *)scheduledNotifications { return [_scheduled copy]; }
+- (void)setScheduledNotifications:(NSArray<NSUserNotification *> *)list {
+    _scheduled = list ? [list mutableCopy] : [NSMutableArray array];
+}
+- (void)deliverNotification:(NSUserNotification *)notification {
+    if (notification) [_delivered addObject:notification];
+}
+- (void)scheduleNotification:(NSUserNotification *)notification {
+    if (notification) [_scheduled addObject:notification];
+}
+- (void)removeDeliveredNotification:(NSUserNotification *)notification {
+    if (notification) [_delivered removeObject:notification];
+}
+- (void)removeAllDeliveredNotifications { [_delivered removeAllObjects]; }
+@end
+
+@interface NSHost : HKShimObject
++ (instancetype)currentHost;
++ (instancetype)hostWithName:(NSString *)name;
++ (instancetype)hostWithAddress:(NSString *)address;
+@property(readonly, copy) NSString *name;
+@property(readonly, copy) NSArray<NSString *> *names;
+@property(readonly, copy) NSString *localizedName;
+@property(readonly, copy) NSString *address;
+@property(readonly, copy) NSArray<NSString *> *addresses;
+@end
+
+@implementation NSHost {
+    NSString *_name;
+    NSString *_addr;
+}
++ (instancetype)currentHost {
+    static NSHost *host;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        host = [[NSHost alloc] init];
+        host->_name = [NSProcessInfo processInfo].hostName ?: @"localhost";
+        host->_addr = @"127.0.0.1";
+    });
+    return host;
+}
++ (instancetype)hostWithName:(NSString *)name {
+    NSHost *h = [[NSHost alloc] init];
+    h->_name = [name copy] ?: @"localhost";
+    h->_addr = @"127.0.0.1";
+    return h;
+}
++ (instancetype)hostWithAddress:(NSString *)address {
+    NSHost *h = [[NSHost alloc] init];
+    h->_name = [address copy] ?: @"localhost";
+    h->_addr = [address copy] ?: @"127.0.0.1";
+    return h;
+}
+- (NSString *)name { return _name ?: @"localhost"; }
+- (NSArray<NSString *> *)names { return @[ self.name ]; }
+- (NSString *)localizedName { return self.name; }
+- (NSString *)address { return _addr ?: @"127.0.0.1"; }
+- (NSArray<NSString *> *)addresses { return @[ self.address ]; }
+@end
 #endif
+
 
 
