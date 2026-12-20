@@ -33,6 +33,7 @@
 #include <sys/ucontext.h>   /* not <ucontext.h>: that one #errors without _XOPEN_SOURCE */
 #include <unistd.h>
 #include <fcntl.h>
+#include <execinfo.h>
 
 /*
  * Provide pipe2 for iOS systems where libc does not export it.
@@ -163,8 +164,31 @@ static void henge_trap_handler(int sig, siginfo_t *info, void *ctx)
         return;
     }
 
-    /* Not ours: restore and re-raise so a genuine breakpoint or bus error is
-     * not silently swallowed. */
+    /* Not ours: log details to stderr so idream.log captures SIGTRAP/SIGBUS
+     * crashes (e.g., Swift fatalError / brk / bus errors) before re-raising. */
+    {
+        char buf[256];
+        uint64_t pc = 0, lr = 0, sp = 0;
+        if (ctx != NULL) {
+            ucontext_t *uc = (ucontext_t *)ctx;
+            pc = uc->uc_mcontext->__ss.__pc;
+            lr = uc->uc_mcontext->__ss.__lr;
+            sp = uc->uc_mcontext->__ss.__sp;
+        }
+        int n = snprintf(buf, sizeof(buf),
+                         "\n[crash] fatal %s (%d) addr=%p pc=0x%llx lr=0x%llx sp=0x%llx\n",
+                         sig == SIGTRAP ? "SIGTRAP" : "SIGBUS",
+                         sig,
+                         info ? info->si_addr : NULL,
+                         (unsigned long long)pc,
+                         (unsigned long long)lr,
+                         (unsigned long long)sp);
+        if (n > 0) (void)write(STDERR_FILENO, buf, (size_t)n);
+        void *frames[32];
+        int nf = backtrace(frames, 32);
+        if (nf > 0) backtrace_symbols_fd(frames, nf, STDERR_FILENO);
+    }
+
     struct sigaction *prev = (sig == SIGTRAP) ? &g_prev_sigtrap : &g_prev_sigbus;
     sigaction(sig, prev, NULL);
     raise(sig);
