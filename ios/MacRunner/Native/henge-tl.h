@@ -9,7 +9,30 @@
    many it copied (0 if the image holds neither), or -1 with a reason in err. */
 int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errlen);
 int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, size_t errlen);
+int henge_tl_import_pkg(const char *pkg_path, const char *dest_dir, char *err, size_t errlen);
 void henge_tl_tar_progress(unsigned long long *done, unsigned long long *total);
+void henge_tl_reset_cli_slots(void);
+
+/* On-device compatibility inspection report for a Mac .app or Mach-O binary. */
+typedef struct HengeTlCompatReport {
+    int has_arm64;
+    int has_arm64e;
+    int has_x86_64;
+    int total_dylibs;
+    int bundled_dylibs;
+    int ios_native_dylibs;
+    int shimmed_dylibs;
+    int missing_dylibs;
+    int uses_appkit;
+    int uses_metal;
+    int uses_opengl;
+    int uses_coreaudio;
+    int uses_swift;
+    int score; /* 0 = incompatible (Intel-only), 1 = experimental, 2 = shimmed, 3 = native ready */
+    char missing_list[1024]; /* comma-separated missing macOS-only frameworks/libraries */
+    char summary[512];
+} HengeTlCompatReport;
+int henge_tl_inspect_compat(const char *path, HengeTlCompatReport *out, char *err, size_t errlen);
 
 /* What an app or program is. kind: what its code needs, worst first (an app linking AppKit is HENGE_TL_APPKIT even
    if it also links Foundation). 0, or -1 with a reason in err. */

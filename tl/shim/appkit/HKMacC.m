@@ -1004,6 +1004,16 @@ __attribute__((constructor)) static void hk_mac_metal_compat_ctor(void) {
 }
 #endif
 
+NSArray *hk_MTLCopyAllDevices(void) __asm__("_MTLCopyAllDevices") NS_RETURNS_RETAINED;
+NSArray *hk_MTLCopyAllDevices(void) {
+#if TARGET_OS_IPHONE
+    hk_install_mac_metal_compat();
+#endif
+    id device = MTLCreateSystemDefaultDevice();
+    return device ? @[ device ] : @[];
+}
+HK_FN(void, MTLRemoveDeviceObserver, (id observer)) { (void)observer; }
+
 NSArray *hk_MTLCopyAllDevicesWithObserver(__strong id *observer, id handler) __asm__("_MTLCopyAllDevicesWithObserver")
     NS_RETURNS_RETAINED;
 NSArray *hk_MTLCopyAllDevicesWithObserver(__strong id *observer, id handler) {
@@ -1259,6 +1269,182 @@ HK_FN(OSStatus, SecKeychainItemFreeAttributesAndData, (void *attributes, void *d
     (void)attributes;
     free(data);
     return 0;
+}
+
+/* ---- Modern SecItem* plist-backed Keychain shim for guest apps (avoids -34018 on sideloaded iOS builds) ---- */
+static NSMutableArray<NSMutableDictionary *> *g_sec_items;
+static NSString *g_sec_items_path;
+static NSLock *g_sec_items_lock;
+
+static void hk_sec_items_load(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_sec_items_lock = [NSLock new];
+        NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString *dir = docs.firstObject ?: NSTemporaryDirectory();
+        g_sec_items_path = [dir stringByAppendingPathComponent:@"MacRunnerSecItems.plist"];
+        NSArray *loaded = [NSArray arrayWithContentsOfFile:g_sec_items_path];
+        g_sec_items = [NSMutableArray array];
+        for (id entry in loaded) {
+            if ([entry isKindOfClass:[NSDictionary class]]) [g_sec_items addObject:[entry mutableCopy]];
+        }
+    });
+}
+
+static void hk_sec_items_save(void) {
+    [g_sec_items writeToFile:g_sec_items_path atomically:YES];
+}
+
+static BOOL hk_sec_is_meta(id k) {
+    static NSSet *meta;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        meta = [NSSet setWithArray:@[
+            @"r_Data", @"r_Attributes", @"r_Ref", @"r_PersistentRef", @"m_Limit",
+            @"nleg", @"agrp", @"sync", @"pdmn", @"v_Data", @"u_OpPrompt", @"u_AuthUI",
+            @"accc", @"usek", @"m_SearchList", @"m_CaseInsensitive", @"cdat", @"mdat"
+        ]];
+    });
+    return [meta containsObject:k];
+}
+
+static BOOL hk_sec_is_plist_safe(id v) {
+    return [v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSData class]] ||
+           [v isKindOfClass:[NSNumber class]] || [v isKindOfClass:[NSDate class]] ||
+           [v isKindOfClass:[NSArray class]] || [v isKindOfClass:[NSDictionary class]];
+}
+
+static BOOL hk_sec_matches(NSDictionary *item, NSDictionary *q) {
+    for (id k in q) {
+        if (hk_sec_is_meta(k)) continue;
+        id v = item[k];
+        if (!v || ![v isEqual:q[k]]) return NO;
+    }
+    return YES;
+}
+
+static NSArray<NSMutableDictionary *> *hk_sec_find(NSDictionary *q) {
+    NSMutableArray *r = [NSMutableArray array];
+    for (NSMutableDictionary *i in g_sec_items) {
+        if (hk_sec_matches(i, q)) [r addObject:i];
+    }
+    return r;
+}
+
+static id hk_sec_result_for(NSDictionary *item, NSDictionary *q) {
+    BOOL wantData = [q[@"r_Data"] boolValue];
+    BOOL wantAttrs = [q[@"r_Attributes"] boolValue];
+    if (wantAttrs) {
+        NSMutableDictionary *r = [item mutableCopy];
+        if (!wantData) [r removeObjectForKey:@"v_Data"];
+        return r;
+    }
+    if (wantData) return item[@"v_Data"] ?: (id)[NSData data];
+    return nil;
+}
+
+OSStatus hk_sec_item_add(CFDictionaryRef attrsRef, CFTypeRef *result) {
+    if (result) *result = NULL;
+    if (!attrsRef) return -50; /* errSecParam */
+    hk_sec_items_load();
+    NSDictionary *attrs = (__bridge NSDictionary *)attrsRef;
+    [g_sec_items_lock lock];
+    @try {
+        if (!attrs[@"class"]) return -50;
+        NSMutableDictionary *key = [NSMutableDictionary dictionary];
+        for (id k in attrs) {
+            if (!hk_sec_is_meta(k) && ![k isEqual:@"labl"] && ![k isEqual:@"icmt"] && ![k isEqual:@"desc"])
+                key[k] = attrs[k];
+        }
+        if (hk_sec_find(key).count) return kHKErrSecDuplicateItem;
+        NSMutableDictionary *item = [NSMutableDictionary dictionary];
+        for (id k in attrs) {
+            if (![k isKindOfClass:[NSString class]]) continue;
+            if ([k isEqual:@"r_Data"] || [k isEqual:@"r_Attributes"] || [k isEqual:@"r_Ref"] ||
+                [k isEqual:@"r_PersistentRef"] || [k isEqual:@"nleg"]) continue;
+            id v = attrs[k];
+            if (hk_sec_is_plist_safe(v)) item[k] = v;
+        }
+        NSDate *now = [NSDate date];
+        item[@"cdat"] = now;
+        item[@"mdat"] = now;
+        [g_sec_items addObject:item];
+        hk_sec_items_save();
+        if (result) {
+            id r = hk_sec_result_for(item, attrs);
+            *result = r ? CFBridgingRetain(r) : NULL;
+        }
+        return 0;
+    } @finally {
+        [g_sec_items_lock unlock];
+    }
+}
+
+OSStatus hk_sec_item_copy_matching(CFDictionaryRef qRef, CFTypeRef *result) {
+    if (result) *result = NULL;
+    if (!qRef) return -50;
+    hk_sec_items_load();
+    NSDictionary *q = (__bridge NSDictionary *)qRef;
+    [g_sec_items_lock lock];
+    @try {
+        NSArray<NSMutableDictionary *> *m = hk_sec_find(q);
+        if (!m.count) return kHKErrSecItemNotFound;
+        BOOL all = [q[@"m_Limit"] isEqual:@"m_LimitAll"];
+        if (!result) return 0;
+        if (all) {
+            NSMutableArray *r = [NSMutableArray array];
+            for (NSDictionary *i in m) {
+                id x = hk_sec_result_for(i, q);
+                if (x) [r addObject:x];
+            }
+            *result = CFBridgingRetain(r);
+        } else {
+            id x = hk_sec_result_for(m.firstObject, q);
+            *result = x ? CFBridgingRetain(x) : NULL;
+        }
+        return 0;
+    } @finally {
+        [g_sec_items_lock unlock];
+    }
+}
+
+OSStatus hk_sec_item_update(CFDictionaryRef qRef, CFDictionaryRef upRef) {
+    if (!qRef || !upRef) return -50;
+    hk_sec_items_load();
+    NSDictionary *q = (__bridge NSDictionary *)qRef;
+    NSDictionary *up = (__bridge NSDictionary *)upRef;
+    [g_sec_items_lock lock];
+    @try {
+        NSArray<NSMutableDictionary *> *m = hk_sec_find(q);
+        if (!m.count) return kHKErrSecItemNotFound;
+        NSDate *now = [NSDate date];
+        for (NSMutableDictionary *i in m) {
+            for (id k in up) {
+                if ([k isKindOfClass:[NSString class]] && hk_sec_is_plist_safe(up[k])) i[k] = up[k];
+            }
+            i[@"mdat"] = now;
+        }
+        hk_sec_items_save();
+        return 0;
+    } @finally {
+        [g_sec_items_lock unlock];
+    }
+}
+
+OSStatus hk_sec_item_delete(CFDictionaryRef qRef) {
+    if (!qRef) return -50;
+    hk_sec_items_load();
+    NSDictionary *q = (__bridge NSDictionary *)qRef;
+    [g_sec_items_lock lock];
+    @try {
+        NSArray<NSMutableDictionary *> *m = hk_sec_find(q);
+        if (!m.count) return kHKErrSecItemNotFound;
+        [g_sec_items removeObjectsInArray:m];
+        hk_sec_items_save();
+        return 0;
+    } @finally {
+        [g_sec_items_lock unlock];
+    }
 }
 HK_FN(OSStatus, SecAccessCreate, (CFStringRef descriptor, CFArrayRef trusted, void **access)) {
     SEC_OUT(access);

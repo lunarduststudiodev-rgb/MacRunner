@@ -932,9 +932,21 @@ struct MacAppScreen: View {
     @AppStorage("henge.tl.resH") private var resH = 0
     @AppStorage("henge.tl.resRetina") private var resRetina = false
 
+    private static func activeDisplayScreen() -> UIScreen {
+        for scene in UIApplication.shared.connectedScenes {
+            if let ws = scene as? UIWindowScene, ws.activationState == .foregroundActive {
+                return ws.screen
+            }
+        }
+        if let ext = UIScreen.screens.first(where: { $0 !== UIScreen.main }) {
+            return ext
+        }
+        return UIScreen.main
+    }
+
     private var screen: CGSize {
         if resAuto { return MacAppScreen.screenSize() }
-        let nb = UIScreen.main.nativeBounds
+        let nb = MacAppScreen.activeDisplayScreen().nativeBounds
         let defW = max(640, (Int((max(nb.width, nb.height) * 0.5).rounded()) / 2) * 2)
         let defH = max(480, (Int((min(nb.width, nb.height) * 0.5).rounded()) / 2) * 2)
         let w = resW > 0 ? resW : defW
@@ -943,15 +955,18 @@ struct MacAppScreen: View {
     }
 
     private var screenScale: CGFloat {
-        resAuto ? min(UIScreen.main.scale, 2) : (resRetina ? 2.0 : 1.0)
+        let active = MacAppScreen.activeDisplayScreen()
+        return resAuto ? min(active.scale, 2) : (resRetina ? 2.0 : 1.0)
     }
 
-    /// The Mac's screen in points: the device's long side by short side, made a little larger than the device so
-    /// a desktop app has room (it is shown scaled down to fit).
+    /// The Mac's screen in points: uses the active external monitor's native bounds when connected,
+    /// otherwise the device's long side by short side.
     static func screenSize() -> CGSize {
-        let b = UIScreen.main.bounds.size
+        let active = activeDisplayScreen()
+        let b = active.bounds.size
         let long = max(b.width, b.height), short = min(b.width, b.height)
-        let zoom: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 1.0 : 1.35
+        let isExternal = (active !== UIScreen.main)
+        let zoom: CGFloat = (isExternal || UIDevice.current.userInterfaceIdiom == .pad) ? 1.0 : 1.35
         return CGSize(width: (long * zoom).rounded(), height: (short * zoom).rounded())
     }
 
