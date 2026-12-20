@@ -1266,7 +1266,29 @@ private struct M3ShortcutSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Add Shortcut")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(p.textPrimary)
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Text("Done")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(p.onPrimaryContainer)
+                        .padding(.horizontal, 14).padding(.vertical, 7)
+                        .background(p.primaryContainer, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+            .background(p.canvas)
+
+            Rectangle().fill(p.outline).frame(height: 1)
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 14) {
@@ -1349,15 +1371,10 @@ private struct M3ShortcutSheet: View {
                 }
                 .padding(20)
             }
-            .background(p.canvas)
-            .navigationTitle("Add Shortcut")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(p.canvas.ignoresSafeArea())
+        .presentationDetents([.medium, .large])
     }
 
     private func shortcutStep(number: String, text: String) -> some View {

@@ -15,20 +15,21 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     private var lastGcClickButton: Int = -1
     private var lastGcClickCount: Int32 = 1
     private var sawAppLock = false
+    private var hasHostedUIViews = false
     var onCursorStateChange: (() -> Void)?
     private let stage = CALayer()
     private var holders: [CALayer] = []
     var screen = CGSize(width: 1180, height: 680)
 
-    /// The Mac's pointer, drawn over the screen (fingers have none): in the Mac's points, origin bottom left.
+    /// The Mac's pointer, kept hidden so the native iPadOS cursor is used.
     private var cursor = CGPoint(x: 590, y: 340)
     private let arrow = CAShapeLayer()
     private var touchGestures: [UIGestureRecognizer] = []
     private var padGestures: [UIGestureRecognizer] = []
 
-    /// Trackpad mode (the default): fingers work the pointer as on a Mac's trackpad. Off: touch where to click.
+    /// Trackpad mode: fingers work the pointer as on a Mac's trackpad. Off (default): direct touch & native iPadOS pointer.
     static let trackpadKey = "henge.macapps.trackpad"
-    var trackpad = UserDefaults.standard.object(forKey: MacScreenUIView.trackpadKey) as? Bool ?? true {
+    var trackpad = UserDefaults.standard.object(forKey: MacScreenUIView.trackpadKey) as? Bool ?? false {
         didSet {
             UserDefaults.standard.set(trackpad, forKey: Self.trackpadKey)
             applyMode()
@@ -87,8 +88,6 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         drag.maximumNumberOfTouches = 1
         let click = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
         click.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
-        // Only a mouse's or trackpad's: a finger's tap has no buttons, and this took it as a right click where the
-        // finger was (the pointer jumped there and nothing was clicked).
         let rightClick = UITapGestureRecognizer(target: self, action: #selector(rightClicked(_:)))
         rightClick.buttonMaskRequired = .secondary
         rightClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
@@ -96,23 +95,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
         pinch.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         addGestureRecognizer(pinch)
-        // The pointer: the Mac's arrow, white with a dark edge, its tip at the point.
-        let path = UIBezierPath()
-        path.move(to: .zero)
-        for p in [CGPoint(x: 0, y: 17), CGPoint(x: 4.2, y: 12.8), CGPoint(x: 7.2, y: 19.4), CGPoint(x: 10, y: 18.2),
-                  CGPoint(x: 7.1, y: 11.8), CGPoint(x: 12.6, y: 11.8)] { path.addLine(to: p) }
-        path.close()
-        arrow.path = path.cgPath
-        arrow.fillColor = UIColor.white.cgColor
-        arrow.strokeColor = UIColor.black.cgColor
-        arrow.lineWidth = 1.1
-        arrow.lineJoin = .round
-        arrow.anchorPoint = .zero
-        arrow.bounds = CGRect(x: 0, y: 0, width: 13, height: 20)
-        arrow.zPosition = 10
-        arrow.shadowOpacity = 0.35
-        arrow.shadowRadius = 1.5
-        arrow.shadowOffset = CGSize(width: 0, height: 1)
+        // Always hide the drawn macOS arrow so the native iPadOS cursor is used.
+        arrow.isHidden = true
         layer.addSublayer(arrow)
         applyMode()
         inputAssistantItem.leadingBarButtonGroups = [] // no shortcut bar over the Mac's screen
@@ -128,18 +112,20 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     }
 
     func refreshCursorState(requestLock: Bool = true) {
-        if henge_tl_app_cursor_hidden() != 0 || henge_tl_app_mouse_locked() != 0 {
+        let appWantsLock = henge_tl_app_mouse_locked() != 0
+        if appWantsLock {
             sawAppLock = true
         }
-        let hide = sawAppLock || henge_tl_app_cursor_hidden() != 0 || henge_tl_app_mouse_locked() != 0
-        arrow.isHidden = hide
+        arrow.isHidden = true
         pointerInteractionRef?.invalidate()
-        if requestLock && window != nil { PointerLock.set(true) }
+        if requestLock && window != nil {
+            PointerLock.set(appWantsLock)
+        }
         onCursorStateChange?()
     }
 
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
-        if henge_tl_app_cursor_hidden() != 0 || henge_tl_app_mouse_locked() != 0 || PointerLock.isLocked {
+        if henge_tl_app_mouse_locked() != 0 {
             if #available(iOS 15.0, *) { return UIPointerStyle.hidden() }
         }
         return nil
@@ -155,7 +141,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
             guard let self else { return }
             if let m = n.object as? GCMouse { self.attachMouse(m) }
             else { GCMouse.mice().forEach(self.attachMouse) }
-            if self.window != nil { PointerLock.set(true) }
+            if self.window != nil && henge_tl_app_mouse_locked() != 0 { PointerLock.set(true) }
         })
         observers.append(NotificationCenter.default.addObserver(forName: .GCMouseDidDisconnect, object: nil, queue: .main) { [weak self] n in
             guard let self, let m = n.object as? GCMouse else { return }
@@ -169,27 +155,19 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         })
         observers.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.window != nil else { return }
-            _ = self.becomeFirstResponder()
+            if !self.hasHostedUIViews {
+                _ = self.becomeFirstResponder()
+            }
             GCMouse.mice().forEach(self.attachMouse)
-            PointerLock.set(true)
+            PointerLock.set(henge_tl_app_mouse_locked() != 0)
             self.onCursorStateChange?()
             self.refreshCursorState(requestLock: false)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                guard let self, self.window != nil, UIApplication.shared.applicationState == .active else { return }
-                PointerLock.set(true)
-                self.onCursorStateChange?()
-            }
         })
         observers.append(NotificationCenter.default.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, self.window != nil else { return }
-            PointerLock.set(true)
+            PointerLock.set(henge_tl_app_mouse_locked() != 0)
             self.onCursorStateChange?()
             self.refreshCursorState(requestLock: false)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                guard let self, self.window != nil, UIApplication.shared.applicationState == .active else { return }
-                PointerLock.set(true)
-                self.onCursorStateChange?()
-            }
         })
     }
 
@@ -308,8 +286,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
 
     private func moveCursor(to p: CGPoint) {
         cursor = CGPoint(x: min(max(p.x, 0), screen.width - 1), y: min(max(p.y, 0), screen.height - 1))
-        if henge_tl_app_cursor_hidden() != 0 || henge_tl_app_mouse_locked() != 0 { sawAppLock = true }
-        arrow.isHidden = sawAppLock || henge_tl_app_cursor_hidden() != 0 || henge_tl_app_mouse_locked() != 0
+        if henge_tl_app_mouse_locked() != 0 { sawAppLock = true }
+        arrow.isHidden = true
         placeArrow()
         if trackpad { followPointer() }
     }
@@ -385,15 +363,15 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        // The screen takes the keyboard from the start (a hardware keyboard types into the app at once); the on-screen
-        // one comes only with the keyboard button.
         if window != nil {
             attachInput()
-            PointerLock.set(true)
+            PointerLock.set(henge_tl_app_mouse_locked() != 0)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.window != nil else { return }
-                _ = self.becomeFirstResponder()
-                PointerLock.set(true)
+                if !self.hasHostedUIViews {
+                    _ = self.becomeFirstResponder()
+                }
+                PointerLock.set(henge_tl_app_mouse_locked() != 0)
             }
         } else {
             sawAppLock = false
@@ -512,7 +490,12 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
             }
         }
         let hasHosted = !activeHosted.isEmpty
+        hasHostedUIViews = hasHosted
         gestureRecognizers?.forEach { $0.isEnabled = !hasHosted }
+        if hasHosted {
+            if isFirstResponder { resignFirstResponder() }
+            PointerLock.set(false)
+        }
     }
 
     /// A point in this view to the Mac's screen (points, origin at the bottom left).
@@ -626,7 +609,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
 
     // MARK: the keyboard
 
-    override var canBecomeFirstResponder: Bool { true }
+    override var canBecomeFirstResponder: Bool { !hasHostedUIViews }
     var hasText: Bool { true }
 
     func insertText(_ text: String) {
@@ -659,7 +642,12 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
 
     /// A hardware keyboard: every key with its Mac key code, held as long as it is held, with its modifiers (Command
     /// shortcuts included). Not passed on, so the text path (insertText) doesn't type it a second time.
+    /// When hosting a native WKWebView/UIView (e.g. Tauri/DBX), pass all hardware presses straight to UIKit.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if hasHostedUIViews {
+            super.pressesBegan(presses, with: event)
+            return
+        }
         var rest = Set<UIPress>()
         for p in presses {
             guard let k = p.key, let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
@@ -669,6 +657,10 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if hasHostedUIViews {
+            super.pressesEnded(presses, with: event)
+            return
+        }
         var rest = Set<UIPress>()
         for p in presses {
             guard let k = p.key, let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
@@ -677,7 +669,13 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         if !rest.isEmpty { super.pressesEnded(rest, with: event) }
     }
 
-    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) { pressesEnded(presses, with: event) }
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if hasHostedUIViews {
+            super.pressesCancelled(presses, with: event)
+            return
+        }
+        pressesEnded(presses, with: event)
+    }
 }
 
 /// Modifiers tapped on the key row: held for the next key, then let go (AppKit's flag bits).
@@ -829,27 +827,31 @@ final class MacScreenHostVC: UIViewController {
     }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        _ = screenView.becomeFirstResponder()
-        PointerLock.set(true)
-        if #available(iOS 14.0, *) { setNeedsUpdateOfPrefersPointerLocked() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self, self.view.window != nil, UIApplication.shared.applicationState == .active else { return }
-            PointerLock.set(true)
-            if #available(iOS 14.0, *) { self.setNeedsUpdateOfPrefersPointerLocked() }
+        if screenView.canBecomeFirstResponder {
+            _ = screenView.becomeFirstResponder()
         }
+        PointerLock.set(henge_tl_app_mouse_locked() != 0)
+        if #available(iOS 14.0, *) { setNeedsUpdateOfPrefersPointerLocked() }
     }
     override var prefersPointerLocked: Bool { PointerLock.isWanted }
 }
 
 struct MacScreenView: UIViewControllerRepresentable {
     let screen: CGSize
+    var isMinimized: Bool = false
     func makeUIViewController(context: Context) -> MacScreenHostVC {
         let vc = MacScreenHostVC()
         vc.screenView.screen = screen
         MacScreenHub.shared.view = vc.screenView
         return vc
     }
-    func updateUIViewController(_ vc: MacScreenHostVC, context: Context) { vc.screenView.refresh() }
+    func updateUIViewController(_ vc: MacScreenHostVC, context: Context) {
+        vc.view.isHidden = isMinimized
+        vc.view.isUserInteractionEnabled = !isMinimized
+        if !isMinimized {
+            vc.screenView.refresh()
+        }
+    }
 }
 
 /// The app's menu bar menus (a Mac app's menu bar has no place on the phone), as an iOS menu: built afresh each time
@@ -923,7 +925,7 @@ struct MacAppScreen: View {
     @State private var status = "Loading…"
     @State private var loadFailure: String?
     @State private var started = false
-    @State private var trackpad = UserDefaults.standard.object(forKey: MacScreenUIView.trackpadKey) as? Bool ?? true
+    @State private var trackpad = UserDefaults.standard.object(forKey: MacScreenUIView.trackpadKey) as? Bool ?? false
     @State private var hudHidden = false
     @AppStorage("henge.tl.resAuto") private var resAuto = true
     @AppStorage("henge.tl.resW") private var resW = 0
@@ -956,33 +958,62 @@ struct MacAppScreen: View {
     var body: some View {
         let _ = interfaceLocale
         ZStack(alignment: .topLeading) {
-            MacScreenView(screen: screen).ignoresSafeArea()
+            MacScreenView(screen: screen, isMinimized: isMinimized).ignoresSafeArea()
             if loadFailure == nil {
                 Group {
                     if hudHidden {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.2)) { hudHidden = false }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.65))
-                                .frame(width: 30, height: 30)
-                                .background(.black.opacity(0.28), in: Circle())
+                        HStack(spacing: 8) {
+                            if let onMinimize {
+                                Button {
+                                    PointerLock.set(false)
+                                    MacScreenHub.shared.view?.endEditing(true)
+                                    MacScreenHub.shared.view?.resignFirstResponder()
+                                    onMinimize()
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "chevron.left")
+                                        Text("MacRunner")
+                                    }
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.9))
+                                    .padding(.horizontal, 12).padding(.vertical, 7)
+                                    .background(.black.opacity(0.55), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) { hudHidden = false }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.8))
+                                    .frame(width: 30, height: 30)
+                                    .background(.black.opacity(0.45), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.text("Show Controls"))
                         }
-                        .accessibilityLabel(L10n.text("Show Controls"))
                     } else {
                         HStack(spacing: 10) {
                             if let onMinimize {
                                 Button {
                                     PointerLock.set(false)
+                                    MacScreenHub.shared.view?.endEditing(true)
                                     MacScreenHub.shared.view?.resignFirstResponder()
                                     onMinimize()
                                 } label: {
-                                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                        .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-                                        .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "chevron.left")
+                                            .font(.system(size: 13, weight: .bold))
+                                        Text("MacRunner")
+                                            .font(.system(size: 13, weight: .semibold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 14).padding(.vertical, 9)
+                                    .background(.black.opacity(0.65), in: Capsule())
                                 }
-                                .accessibilityLabel(L10n.text("Minimize to MacRunner"))
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(L10n.text("Return to MacRunner"))
                             }
                             Button {
                                 trackpad.toggle()
@@ -990,27 +1021,32 @@ struct MacAppScreen: View {
                             } label: {
                                 Image(systemName: trackpad ? "cursorarrow" : "hand.point.up.left")
                                     .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-                                    .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+                                    .frame(width: 38, height: 38).background(.black.opacity(0.55), in: Circle())
                             }
+                            .buttonStyle(.plain)
                             .accessibilityLabel(trackpad ? L10n.text("Trackpad Mode") : L10n.text("Direct Touch Mode"))
                             MacMenuButton().frame(width: 38, height: 38)
                             Button { MacScreenHub.shared.view?.toggleKeyboard() } label: {
                                 Image(systemName: "keyboard").font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-                                    .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+                                    .frame(width: 38, height: 38).background(.black.opacity(0.55), in: Circle())
                             }
+                            .buttonStyle(.plain)
                             .accessibilityLabel(L10n.text("Keyboard"))
                             Button {
                                 withAnimation(.easeInOut(duration: 0.2)) { hudHidden = true }
                             } label: {
-                                Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium)).foregroundStyle(.white.opacity(0.8))
-                                    .frame(width: 34, height: 34).background(.black.opacity(0.45), in: Circle())
+                                Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium)).foregroundStyle(.white.opacity(0.85))
+                                    .frame(width: 34, height: 34).background(.black.opacity(0.55), in: Circle())
                             }
+                            .buttonStyle(.plain)
                             .accessibilityLabel(L10n.text("Hide Controls"))
                         }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .padding(14)
+                .padding(.trailing, 18)
+                .padding(.bottom, 18)
+                .zIndex(100)
             }
             if let loadFailure {
                 ZStack {
