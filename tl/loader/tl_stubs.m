@@ -100,11 +100,30 @@ uint64_t tl_missing_data(const char *sym) {
 }
 
 /* For an import known to be data (the program never calls it): a class or ivar as above; anything else a string of
-   its own name, which is what most constants of Apple's libraries are (keys, notification names, error domains). */
+   its own name, which is what most constants of Apple's libraries are (keys, notification names, error domains).
+   Never return a non-executable heap pointer for Swift mangled functions/metadata accessors (_$s...Ma, etc.),
+   which Swift invokes indirectly through GOT/metadata tables. */
+static int looks_like_swift_function(const char *sym) {
+    if (strncmp(sym, "_$s", 3) != 0 && strncmp(sym, "_$S", 3) != 0) return 0;
+    size_t n = strlen(sym);
+    if (n >= 2 && !strcmp(sym + n - 2, "Ma")) return 1; /* metadata accessor function */
+    if (n >= 2 && !strcmp(sym + n - 2, "Wl")) return 1; /* lazy protocol witness accessor */
+    if (n >= 2 && !strcmp(sym + n - 2, "TA")) return 1; /* partial apply thunk */
+    if (n >= 2 && !strcmp(sym + n - 2, "TR")) return 1; /* reabstraction thunk */
+    if (n >= 2 && !strcmp(sym + n - 2, "vg")) return 1; /* getter */
+    if (n >= 2 && !strcmp(sym + n - 2, "vs")) return 1; /* setter */
+    if (n >= 2 && !strcmp(sym + n - 2, "fC")) return 1; /* allocating initializer */
+    if (n >= 2 && !strcmp(sym + n - 2, "fc")) return 1; /* initializer */
+    if (n >= 2 && !strcmp(sym + n - 2, "FZ")) return 1; /* static method */
+    if (n >= 1 && sym[n - 1] == 'F') return 1;          /* function */
+    return 0;
+}
+
 uint64_t tl_missing_data_any(const char *sym) {
     uint64_t known = tl_missing_data(sym);
     if (known) return known;
     if (sym[0] != '_') return 0;
+    if (looks_like_swift_function(sym)) return 0;
     @autoreleasepool {
         void **slot = calloc(1, 64);
         *slot = (void *)CFBridgingRetain([[NSString alloc] initWithUTF8String:sym + 1]);
