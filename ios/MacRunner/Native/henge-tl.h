@@ -72,5 +72,7 @@ void henge_tl_app_on_cursor_change(void (*callback)(void));
 const void *henge_tl_app_main_menu(void);
 /* Chooses the item at a path from henge_tl_app_main_menu: its action is sent, as AppKit does. Main thread. */
 void henge_tl_app_menu_choose(const int *path, int depth);
+int henge_tl_app_hosted_uiview_count(void);
+void *henge_tl_app_hosted_uiview(int index);
 
 #endif

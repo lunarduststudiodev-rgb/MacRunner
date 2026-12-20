@@ -493,6 +493,26 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
             holders.append(holder)
         }
         CATransaction.commit()
+
+        // Mount any real UIKit views (e.g., WKWebView / Tauri WryWebView) directly into
+        // MacScreenView so WebKit renders live and receives native iOS touch, scroll, and keyboard.
+        let hostedCount = Int(henge_tl_app_hosted_uiview_count())
+        var activeHosted: [UIView] = []
+        for i in 0..<hostedCount {
+            guard let raw = henge_tl_app_hosted_uiview(Int32(i)) else { continue }
+            let v = Unmanaged<UIView>.fromOpaque(raw).takeUnretainedValue()
+            activeHosted.append(v)
+            if v.superview !== self {
+                v.removeFromSuperview()
+                v.frame = bounds
+                v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                addSubview(v)
+            } else if v.frame != bounds {
+                v.frame = bounds
+            }
+        }
+        let hasHosted = !activeHosted.isEmpty
+        gestureRecognizers?.forEach { $0.isEnabled = !hasHosted }
     }
 
     /// A point in this view to the Mac's screen (points, origin at the bottom left).

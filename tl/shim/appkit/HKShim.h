@@ -472,6 +472,7 @@ void hk_post_key(NSWindow *window, NSEventType type, unsigned short keycode, NSS
 
 /* The application's windows that are on screen, back to front. */
 NSArray<NSWindow *> *hk_visible_windows(void);
+NSArray *hk_hosted_uiviews(void);
 
 /* ---- binding: what Henge's AppKit answers for a symbol a program imports from AppKit (and the Mac-only C
    libraries handled here: Carbon, ApplicationServices, CoreVideo's display link, CoreGraphics's displays) ---- */

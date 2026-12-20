@@ -2435,15 +2435,59 @@ static BOOL g_customize_touch_bar_item;
 @protocol NSToolbarDelegate <NSObject>
 @end
 
+@protocol NSDraggingSource <NSObject>
+@end
+
+@protocol NSTableViewDataSource <NSObject>
+@end
+
+@protocol NSTableViewDelegate <NSObject>
+@end
+
+@protocol NSOutlineViewDataSource <NSObject>
+@end
+
+@protocol NSOutlineViewDelegate <NSObject>
+@end
+
+@protocol NSSplitViewDelegate <NSObject>
+@end
+
+@protocol NSTabViewDelegate <NSObject>
+@end
+
+@protocol NSTextFieldDelegate <NSObject>
+@end
+
+@protocol NSTextViewDelegate <NSObject>
+@end
+
+@protocol NSPopoverDelegate <NSObject>
+@end
+
+@protocol NSControlTextEditingDelegate <NSObject>
+@end
+
 @interface HKAppKitProtocolAnchor : NSObject <
     NSTextInputClient,
     NSWindowDelegate,
     NSApplicationDelegate,
     NSDraggingDestination,
+    NSDraggingSource,
     NSMenuDelegate,
     NSUserInterfaceValidations,
     NSOpenSavePanelDelegate,
-    NSToolbarDelegate
+    NSToolbarDelegate,
+    NSTableViewDataSource,
+    NSTableViewDelegate,
+    NSOutlineViewDataSource,
+    NSOutlineViewDelegate,
+    NSSplitViewDelegate,
+    NSTabViewDelegate,
+    NSTextFieldDelegate,
+    NSTextViewDelegate,
+    NSPopoverDelegate,
+    NSControlTextEditingDelegate
 >
 @end
 
@@ -2453,10 +2497,21 @@ static BOOL g_customize_touch_bar_item;
     (void)@protocol(NSWindowDelegate);
     (void)@protocol(NSApplicationDelegate);
     (void)@protocol(NSDraggingDestination);
+    (void)@protocol(NSDraggingSource);
     (void)@protocol(NSMenuDelegate);
     (void)@protocol(NSUserInterfaceValidations);
     (void)@protocol(NSOpenSavePanelDelegate);
     (void)@protocol(NSToolbarDelegate);
+    (void)@protocol(NSTableViewDataSource);
+    (void)@protocol(NSTableViewDelegate);
+    (void)@protocol(NSOutlineViewDataSource);
+    (void)@protocol(NSOutlineViewDelegate);
+    (void)@protocol(NSSplitViewDelegate);
+    (void)@protocol(NSTabViewDelegate);
+    (void)@protocol(NSTextFieldDelegate);
+    (void)@protocol(NSTextViewDelegate);
+    (void)@protocol(NSPopoverDelegate);
+    (void)@protocol(NSControlTextEditingDelegate);
 }
 @end
 

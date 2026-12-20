@@ -235,11 +235,33 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
 - (NSRect)bounds { return _bounds; }
 - (NSView *)superview { return _superview; }
 
+static NSHashTable *hk_hosted_uiview_table(void) {
+    static NSHashTable *table = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = [NSHashTable weakObjectsHashTable];
+    });
+    return table;
+}
+
+static void hk_register_hosted_uiview(id view) {
+    if (!view) return;
+    @synchronized(hk_hosted_uiview_table()) {
+        [hk_hosted_uiview_table() addObject:view];
+    }
+}
+
+NSArray *hk_hosted_uiviews(void) {
+    @synchronized(hk_hosted_uiview_table()) {
+        return hk_hosted_uiview_table().allObjects ?: @[];
+    }
+}
+
 /* A view going away leaves its subviews without a superview (they only point back at it, unretained), and its layer
    without it as delegate, as AppKit does: a subview later removed from its superview must not message a freed one. */
 - (void)dealloc {
     for (NSView *v in _subviews)
-        if (v->_superview == self) v->_superview = nil;
+        if ([v isKindOfClass:[NSView class]] && v->_superview == self) v->_superview = nil;
     if (_layer.delegate == (id)self) _layer.delegate = nil;
 }
 - (NSWindow *)window { return _window; }
@@ -249,11 +271,14 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
 - (void)setSubviews:(NSArray<NSView *> *)subviews {
     for (NSView *v in [_subviews copy])
         if (![subviews containsObject:v]) [v removeFromSuperview];
-    for (NSView *v in subviews)
-        if (v->_superview != self) [self addSubview:v];
+    for (NSView *v in subviews) {
+        if (![v isKindOfClass:[NSView class]] || v->_superview != self) [self addSubview:v];
+    }
     [_subviews setArray:subviews];
     no_actions(^{
-        for (NSView *v in subviews) [self->_layer addSublayer:v.layer];
+        for (NSView *v in subviews) {
+            if ([v isKindOfClass:[NSView class]]) [self->_layer addSublayer:v.layer];
+        }
     });
 }
 
@@ -271,23 +296,33 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
 
 - (void)addSubview:(NSView *)view positioned:(NSWindowOrderingMode)place relativeTo:(NSView *)other {
     if (!view || view == self) return;
-    if (view->_superview && view->_superview != self) [view removeFromSuperview];
+    BOOL isNSView = [view isKindOfClass:[NSView class]];
+    if (isNSView) {
+        if (view->_superview && view->_superview != self) [view removeFromSuperview];
+    }
     [view viewWillMoveToSuperview:self];
     [_subviews removeObjectIdenticalTo:view];
     NSUInteger at = other ? [_subviews indexOfObjectIdenticalTo:other] : NSNotFound;
     if (at == NSNotFound) at = place == NSWindowBelow ? 0 : _subviews.count;
     else if (place != NSWindowBelow) at++;
     [_subviews insertObject:view atIndex:at];
-    view->_superview = self;
-    view.nextResponder = self;
-    CALayer *mine = self.layer, *theirs = view.layer;
-    no_actions(^{
-        [theirs removeFromSuperlayer];
-        if (at >= mine.sublayers.count) [mine addSublayer:theirs];
-        else [mine insertSublayer:theirs atIndex:(unsigned)at];
-    });
-    [view hk_syncLayerFlip];
-    [view hk_setWindow:_window];
+    if (isNSView) {
+        view->_superview = self;
+        view.nextResponder = self;
+        CALayer *mine = self.layer, *theirs = view.layer;
+        no_actions(^{
+            [theirs removeFromSuperlayer];
+            if (at >= mine.sublayers.count) [mine addSublayer:theirs];
+            else [mine insertSublayer:theirs atIndex:(unsigned)at];
+        });
+        [view hk_syncLayerFlip];
+        [view hk_setWindow:_window];
+    } else {
+        /* Real UIKit view (e.g. WKWebView / Tauri WryWebView): never corrupt its ivars or
+         * detach its CALayer from its UIView; register it so MacScreen mounts it live. */
+        hk_register_hosted_uiview(view);
+        [_window hk_changed];
+    }
     [self didAddSubview:view];
     [view viewDidMoveToSuperview];
 }
@@ -759,7 +794,8 @@ static BOOL g_allows_auto_tabbing = NO;
     }
     _contentView = view;
     if (!view) return;
-    if (view->_superview) [view removeFromSuperview];
+    BOOL isNSView = [view isKindOfClass:[NSView class]];
+    if (isNSView && view->_superview) [view removeFromSuperview];
     /* The theme frame: the whole window, unflipped at the origin, so the content view's coordinates are as without
        it; it draws nothing, and its layer is not shown (the content view's layer hangs from the window's root). */
     if (!_frameView) {
@@ -767,19 +803,39 @@ static BOOL g_allows_auto_tabbing = NO;
         [_frameView hk_setWindow:self];
         _frameView.nextResponder = self;
     }
-    view->_superview = _frameView;
+    if (isNSView) {
+        view->_superview = _frameView;
+    } else {
+        hk_register_hosted_uiview(view);
+    }
     if (!_frameView->_subviews) _frameView->_subviews = [NSMutableArray array];
     [_frameView->_subviews addObject:view];
     [view setFrame:(NSRect){NSZeroPoint, _frame.size}];
-    CALayer *l = view.layer, *root = _root;
-    no_actions(^{
-        [root addSublayer:l];
-    });
-    [view hk_syncLayerFlip];
-    view.nextResponder = self;
-    [view hk_setWindow:self];
+    if (isNSView) {
+        CALayer *l = view.layer, *root = _root;
+        no_actions(^{
+            [root addSublayer:l];
+        });
+        [view hk_syncLayerFlip];
+        view.nextResponder = self;
+        [view hk_setWindow:self];
+    }
     [self hk_changed];
 }
+
+- (BOOL)isMovableByWindowBackground {
+    return [objc_getAssociatedObject(self, @selector(isMovableByWindowBackground)) boolValue];
+}
+- (void)setMovableByWindowBackground:(BOOL)flag {
+    objc_setAssociatedObject(self, @selector(isMovableByWindowBackground), @(flag), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+- (id)initialFirstResponder {
+    return objc_getAssociatedObject(self, @selector(initialFirstResponder));
+}
+- (void)setInitialFirstResponder:(id)view {
+    objc_setAssociatedObject(self, @selector(initialFirstResponder), view, OBJC_ASSOCIATION_ASSIGN);
+}
+- (void)registerForDraggedTypes:(NSArray *)types { (void)types; }
 
 - (void)hk_viewWillGo:(NSView *)view {
     if (_mouseDownView && [_mouseDownView isDescendantOf:view]) _mouseDownView = nil;

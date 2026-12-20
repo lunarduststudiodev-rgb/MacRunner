@@ -424,6 +424,13 @@ static NSArray<NSWindow *> *shown(void) { return hk_visible_windows(); }
 
 int henge_tl_app_window_count(void) { return (int)shown().count; }
 
+int henge_tl_app_hosted_uiview_count(void) { return (int)hk_hosted_uiviews().count; }
+
+void *henge_tl_app_hosted_uiview(int index) {
+    NSArray *vs = hk_hosted_uiviews();
+    return index >= 0 && index < (int)vs.count ? (__bridge void *)vs[index] : NULL;
+}
+
 void *henge_tl_app_window_layer(int index) {
     NSArray *ws = shown();
     return index >= 0 && index < (int)ws.count ? (__bridge void *)[ws[index] hk_rootLayer] : NULL;
