@@ -2469,15 +2469,63 @@ static BOOL g_customize_touch_bar_item;
  * selector exceptions. */
 @interface UIResponder (HKAppKitCompat)
 - (void)setNextResponder:(id)responder;
+- (BOOL)acceptsFirstResponder;
+- (BOOL)tryToPerform:(SEL)action with:(id)object;
+- (void)doCommandBySelector:(SEL)selector;
+- (BOOL)performKeyEquivalent:(id)event;
+- (void)mouseDown:(id)event;
+- (void)mouseUp:(id)event;
+- (void)mouseMoved:(id)event;
+- (void)mouseDragged:(id)event;
+- (void)rightMouseDown:(id)event;
+- (void)rightMouseUp:(id)event;
+- (void)rightMouseDragged:(id)event;
+- (void)otherMouseDown:(id)event;
+- (void)otherMouseUp:(id)event;
+- (void)otherMouseDragged:(id)event;
+- (void)scrollWheel:(id)event;
+- (void)keyDown:(id)event;
+- (void)keyUp:(id)event;
+- (void)flagsChanged:(id)event;
+- (void)mouseEntered:(id)event;
+- (void)mouseExited:(id)event;
+- (void)cursorUpdate:(id)event;
 @end
 
 @implementation UIResponder (HKAppKitCompat)
-- (void)setNextResponder:(id)responder {
-    (void)responder;
+- (void)setNextResponder:(id)responder { (void)responder; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)tryToPerform:(SEL)action with:(id)object {
+    if ([self respondsToSelector:action]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(self, action, object);
+        return YES;
+    }
+    return NO;
 }
+- (void)doCommandBySelector:(SEL)selector { (void)selector; }
+- (BOOL)performKeyEquivalent:(id)event { (void)event; return NO; }
+- (void)mouseDown:(id)event { (void)event; }
+- (void)mouseUp:(id)event { (void)event; }
+- (void)mouseMoved:(id)event { (void)event; }
+- (void)mouseDragged:(id)event { (void)event; }
+- (void)rightMouseDown:(id)event { (void)event; }
+- (void)rightMouseUp:(id)event { (void)event; }
+- (void)rightMouseDragged:(id)event { (void)event; }
+- (void)otherMouseDown:(id)event { (void)event; }
+- (void)otherMouseUp:(id)event { (void)event; }
+- (void)otherMouseDragged:(id)event { (void)event; }
+- (void)scrollWheel:(id)event { (void)event; }
+- (void)keyDown:(id)event { (void)event; }
+- (void)keyUp:(id)event { (void)event; }
+- (void)flagsChanged:(id)event { (void)event; }
+- (void)mouseEntered:(id)event { (void)event; }
+- (void)mouseExited:(id)event { (void)event; }
+- (void)cursorUpdate:(id)event { (void)event; }
 @end
 
 @interface UIView (HKAppKitCompat)
+- (id)hitTest:(NSPoint)point;
+- (NSArray *)trackingAreas;
 - (BOOL)wantsLayer;
 - (void)setWantsLayer:(BOOL)flag;
 - (BOOL)isFlipped;
@@ -2509,6 +2557,11 @@ static BOOL g_customize_touch_bar_item;
 @end
 
 @implementation UIView (HKAppKitCompat)
+- (id)hitTest:(NSPoint)point {
+    if (self.hidden || self.alpha <= 0.01) return nil;
+    return CGRectContainsPoint(self.frame, point) ? self : nil;
+}
+- (NSArray *)trackingAreas { return @[]; }
 - (BOOL)wantsLayer { return YES; }
 - (void)setWantsLayer:(BOOL)flag { (void)flag; }
 - (BOOL)isFlipped { return YES; }

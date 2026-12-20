@@ -984,20 +984,21 @@ static BOOL is_mouse(NSEventType t) {
 /* Tracking areas: whoever owns an area of the view under the mouse hears it move, enter and leave. */
 - (void)hk_track:(NSEvent *)event {
     NSView *now = [self hk_viewAt:event.locationInWindow];
+    if (now && ![now isKindOfClass:[NSView class]]) now = _contentView;
     NSMutableArray *owners = [NSMutableArray array];
-    for (NSView *v = now; v; v = v->_superview)
+    for (NSView *v = now; v && [v isKindOfClass:[NSView class]]; v = v->_superview)
         for (NSTrackingArea *a in v->_trackingAreas) {
             id owner = [(id)a valueForKey:@"owner"];
             if (owner) [owners addObject:@[ a, owner ]];
         }
     if (_hoverView != now) {
-        for (NSView *v = _hoverView; v; v = v->_superview)
-            if (![now isDescendantOf:v])
+        for (NSView *v = _hoverView; v && [v isKindOfClass:[NSView class]]; v = v->_superview)
+            if (!now || ![now isDescendantOf:v])
                 for (NSTrackingArea *a in [v->_trackingAreas copy]) {
                     id owner = [(id)a valueForKey:@"owner"];
                     if ([owner respondsToSelector:@selector(mouseExited:)]) [owner mouseExited:event];
                 }
-        for (NSView *v = now; v; v = v->_superview)
+        for (NSView *v = now; v && [v isKindOfClass:[NSView class]]; v = v->_superview)
             if (!_hoverView || ![_hoverView isDescendantOf:v])
                 for (NSTrackingArea *a in [v->_trackingAreas copy]) {
                     id owner = [(id)a valueForKey:@"owner"];
