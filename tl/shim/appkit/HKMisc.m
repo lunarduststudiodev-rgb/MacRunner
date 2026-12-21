@@ -3108,23 +3108,88 @@ static id hk_wkprefs_undefinedKey(id self, SEL _cmd, NSString *key) {
     return @NO;
 }
 
-__attribute__((constructor)) static void hk_install_webkit_compat(void) {
+static BOOL hk_view_inside_wkwebview(UIView *v) {
     Class wk = objc_getClass("WKWebView");
-    if (wk) {
-        class_addMethod(wk, sel_registerName("magnification"), (IMP)hk_wk_magnification, "d@:");
-        class_addMethod(wk, sel_registerName("setMagnification:"), (IMP)hk_wk_setMagnification, "v@:d");
-        class_addMethod(wk, sel_registerName("allowsMagnification"), (IMP)hk_wk_allowsMagnification, "B@:");
-        class_addMethod(wk, sel_registerName("setAllowsMagnification:"), (IMP)hk_wk_setAllowsMagnification, "v@:B");
-        class_addMethod(wk, sel_registerName("pageZoom"), (IMP)hk_wk_pageZoom, "d@:");
-        class_addMethod(wk, sel_registerName("setPageZoom:"), (IMP)hk_wk_setPageZoom, "v@:d");
-        class_addMethod(wk, sel_registerName("drawsBackground"), (IMP)hk_wk_drawsBackground, "B@:");
-        class_addMethod(wk, sel_registerName("setDrawsBackground:"), (IMP)hk_wk_setDrawsBackground, "v@:B");
+    if (!wk) return NO;
+    for (UIView *cur = v; cur; cur = cur.superview) {
+        if ([cur isKindOfClass:wk]) return YES;
     }
+    return NO;
+}
+
+static void (*g_orig_edit_menu_present)(id, SEL, id);
+static void hk_edit_menu_present(id self, SEL _cmd, id config) {
+    if ([self respondsToSelector:@selector(view)]) {
+        UIView *v = ((UIView *(*)(id, SEL))objc_msgSend)(self, @selector(view));
+        if (hk_view_inside_wkwebview(v)) return;
+    }
+    if (g_orig_edit_menu_present) g_orig_edit_menu_present(self, _cmd, config);
+}
+
+static id hk_wkcontent_no_menu3(id self, SEL _cmd, id a, id b, id c) {
+    (void)self; (void)_cmd; (void)a; (void)b; (void)c;
+    return nil;
+}
+
+static id hk_wkcontent_no_context_menu(id self, SEL _cmd, id interaction, CGPoint location) {
+    (void)self; (void)_cmd; (void)interaction; (void)location;
+    return nil;
+}
+
+void hk_install_webkit_compat(void) {
+    static BOOL s_edit_menu_hooked = NO;
+    if (!s_edit_menu_hooked) {
+        Class emi = objc_getClass("UIEditMenuInteraction");
+        if (emi) {
+            SEL sel = sel_registerName("presentEditMenuWithConfiguration:");
+            Method m = class_getInstanceMethod(emi, sel);
+            if (m) {
+                g_orig_edit_menu_present = (void (*)(id, SEL, id))method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_edit_menu_present);
+            }
+            s_edit_menu_hooked = YES;
+        }
+    }
+
+    static BOOL s_wk_hooked = NO;
+    if (s_wk_hooked) return;
+    Class wk = objc_getClass("WKWebView");
+    if (!wk) return;
+    s_wk_hooked = YES;
+
+    class_addMethod(wk, sel_registerName("magnification"), (IMP)hk_wk_magnification, "d@:");
+    class_addMethod(wk, sel_registerName("setMagnification:"), (IMP)hk_wk_setMagnification, "v@:d");
+    class_addMethod(wk, sel_registerName("allowsMagnification"), (IMP)hk_wk_allowsMagnification, "B@:");
+    class_addMethod(wk, sel_registerName("setAllowsMagnification:"), (IMP)hk_wk_setAllowsMagnification, "v@:B");
+    class_addMethod(wk, sel_registerName("pageZoom"), (IMP)hk_wk_pageZoom, "d@:");
+    class_addMethod(wk, sel_registerName("setPageZoom:"), (IMP)hk_wk_setPageZoom, "v@:d");
+    class_addMethod(wk, sel_registerName("drawsBackground"), (IMP)hk_wk_drawsBackground, "B@:");
+    class_addMethod(wk, sel_registerName("setDrawsBackground:"), (IMP)hk_wk_setDrawsBackground, "v@:B");
+
     Class prefs = objc_getClass("WKPreferences");
     if (prefs) {
         class_addMethod(prefs, @selector(setValue:forUndefinedKey:), (IMP)hk_wkprefs_setUndefinedKey, "v@:@@");
         class_addMethod(prefs, @selector(valueForUndefinedKey:), (IMP)hk_wkprefs_undefinedKey, "@@:@");
     }
+
+    /* Suppress iOS's native UIEditMenuInteraction and UIContextMenuInteraction popups
+       on WKContentView so macOS WebView apps' own HTML/JS right-click menus are not
+       covered by overlapping iPadOS text-editing/context popups. Hardware keyboard
+       shortcuts (Cmd+C/V/X/A/Z) and DOM contextmenu events remain intact. */
+    Class content = objc_getClass("WKContentView");
+    if (content) {
+        SEL editSel = sel_registerName("editMenuInteraction:menuForConfiguration:suggestedActions:");
+        Method em = class_getInstanceMethod(content, editSel);
+        if (em) method_setImplementation(em, (IMP)hk_wkcontent_no_menu3);
+
+        SEL ctxSel = sel_registerName("contextMenuInteraction:configurationForMenuAtLocation:");
+        Method cm = class_getInstanceMethod(content, ctxSel);
+        if (cm) method_setImplementation(cm, (IMP)hk_wkcontent_no_context_menu);
+    }
+}
+
+__attribute__((constructor)) static void hk_webkit_compat_ctor(void) {
+    hk_install_webkit_compat();
 }
 #endif
 

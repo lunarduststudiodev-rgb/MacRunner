@@ -244,8 +244,19 @@ static NSHashTable *hk_hosted_uiview_table(void) {
     return table;
 }
 
+#if TARGET_OS_IPHONE
+extern void hk_install_webkit_compat(void);
+#endif
+
 static void hk_register_hosted_uiview(id view) {
     if (!view) return;
+#if TARGET_OS_IPHONE
+    hk_install_webkit_compat();
+    SEL lp = sel_registerName("setAllowsLinkPreview:");
+    if ([view respondsToSelector:lp]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(view, lp, NO);
+    }
+#endif
     @synchronized(hk_hosted_uiview_table()) {
         [hk_hosted_uiview_table() addObject:view];
     }

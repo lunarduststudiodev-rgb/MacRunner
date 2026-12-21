@@ -52,10 +52,16 @@ static Class own_class(const char *name) {
 /* They return void *, not Class: ARC would retain and autorelease a returned Class, and a root class that answers no
    messages (Chromium's CrZombie) takes that retain for a message to a freed object and stops the program. */
 Class tl_missing_class_by_name(const char *name); /* tl/loader/tl_stubs.m */
+#if TARGET_OS_IPHONE
+extern void hk_install_webkit_compat(void);
+#endif
 static void *hk_objc_getClass(const char *name) {
     Class own = own_class(name);
     if (own && getenv("HK_LOG_BYNAME")) hk_log("objc_getClass(%s): Henge's", name);
     Class c = own ?: objc_getClass(name);
+#if TARGET_OS_IPHONE
+    if (c && name && name[0] == 'W' && name[1] == 'K') hk_install_webkit_compat();
+#endif
     if (!c && (c = tl_missing_class_by_name(name))) hk_log("objc_getClass(%s): a stand-in (not on this system)", name);
     return (__bridge void *)c;
 }
