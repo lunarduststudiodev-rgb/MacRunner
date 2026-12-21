@@ -3428,8 +3428,13 @@ static int spawn_in_process(pid_t *pid, const char *path, int parent_ns, char *c
     if (!p) return errno ? errno : ENOEXEC;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 16u << 20); /* a process's main thread gets a big stack */
-    int rc = pthread_create(&p->thread, &attr, proc_thread, p);
+    const size_t stacks[] = {8u << 20, 4u << 20, 2u << 20, 1u << 20};
+    int rc = EAGAIN;
+    for (size_t i = 0; i < sizeof(stacks) / sizeof(stacks[0]); i++) {
+        pthread_attr_setstacksize(&attr, stacks[i]);
+        rc = pthread_create(&p->thread, &attr, proc_thread, p);
+        if (rc != EAGAIN && rc != ENOMEM) break;
+    }
     pthread_attr_destroy(&attr);
     if (rc) return rc;
     if (pid) *pid = p->pid;
@@ -4475,14 +4480,16 @@ static void log_free_address_space(void) {
      gets its address but only its upper half is mapped: the lower half stays for others (V8, the host's JIT view);
    - smaller blocks go where nothing is mapped yet, which may be such an unused lower half. */
 typedef struct { uint8_t *at; size_t len; } TlRoomUse;
-static TlRoomUse g_room_used[32];
+#define TL_ROOM_USED_MAX 512
+#define TL_SPARE_USED_MAX 512
+static TlRoomUse g_room_used[TL_ROOM_USED_MAX];
 static int g_room_nused;
 static uint8_t *g_room_pools; /* where the first 32 GB block went: the next 16 GB block overlaps it */
 /* Never-used tops of the big blocks (PartitionAlloc's second pool, Oilpan's cage), for small reservations once the
    held room is full: their owners use them from the bottom, and reach their top half only past 8 GB. */
 static TlRoomUse g_room_spare[4];
 static int g_room_nspare;
-static TlRoomUse g_spare_used[64];
+static TlRoomUse g_spare_used[TL_SPARE_USED_MAX];
 static int g_nspare_used;
 static pthread_mutex_t g_room_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -4508,7 +4515,18 @@ static int room_unused(uint8_t *at, size_t len) {
     return 1;
 }
 static void room_use(uint8_t *at, size_t len) {
-    if (g_room_nused < 32) g_room_used[g_room_nused++] = (TlRoomUse){at, len};
+    for (int i = 0; i < g_room_nused; i++) {
+        if (g_room_used[i].at + g_room_used[i].len == at) {
+            g_room_used[i].len += len;
+            return;
+        }
+        if (at + len == g_room_used[i].at) {
+            g_room_used[i].at = at;
+            g_room_used[i].len += len;
+            return;
+        }
+    }
+    if (g_room_nused < TL_ROOM_USED_MAX) g_room_used[g_room_nused++] = (TlRoomUse){at, len};
 }
 
 /* Whether [at, at + len) is still nothing but inaccessible reservation (the host's hold, or one placed here): never
@@ -4615,7 +4633,7 @@ static void *room_place_prot(size_t len, int prot) {
                     clash = c < g_spare_used[i].at + g_spare_used[i].len && g_spare_used[i].at < c + len;
                 if (!clash) {
                     at = map = c;
-                    if (g_nspare_used < 64) g_spare_used[g_nspare_used++] = (TlRoomUse){c, len};
+                    if (g_nspare_used < TL_SPARE_USED_MAX) g_spare_used[g_nspare_used++] = (TlRoomUse){c, len};
                     how = " (over a big block's never-used top)";
                 }
             }
@@ -4674,7 +4692,7 @@ static void *room_place_file(int fd, size_t len) {
                 clash = c < g_spare_used[i].at + g_spare_used[i].len && g_spare_used[i].at < c + mlen;
             if (!clash) {
                 at = c;
-                if (g_nspare_used < 64) g_spare_used[g_nspare_used++] = (TlRoomUse){c, mlen};
+                if (g_nspare_used < TL_SPARE_USED_MAX) g_spare_used[g_nspare_used++] = (TlRoomUse){c, mlen};
             }
         }
     }
@@ -5228,22 +5246,37 @@ static char *rt_realpath(const char *path, char *out) {
 }
 
 static int rt_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg) {
-    const size_t min_stack = 4u << 20; /* 4 MiB floor (iOS defaults to 512 KiB, too small for Rust/Tokio/TLS stacks) */
-    if (!attr) {
-        pthread_attr_t local;
+    /* On iOS without extended-virtual-addressing, pthread stacks live in the cramped low VA region.
+       A 2 MiB default matches Rust std::thread (4x iOS's 512 KiB default), while capping oversized
+       secondary-thread requests (e.g. Go reading RLIMIT_STACK = 8 MiB) and falling back to 1 MiB /
+       512 KiB on EAGAIN prevents thread-pool exhaustion in multi-runtime apps like Electron + Go. */
+    const size_t min_stack = 2u << 20;
+    const size_t max_stack = 2u << 20;
+    pthread_attr_t local;
+    int destroy_local = 0;
+    size_t sz = min_stack;
+    if (attr) {
+        local = *attr;
+        if (pthread_attr_getstacksize(&local, &sz) != 0) sz = min_stack;
+    } else {
         pthread_attr_init(&local);
-        pthread_attr_setstacksize(&local, min_stack);
-        int rc = pthread_create(thread, &local, start_routine, arg);
-        pthread_attr_destroy(&local);
-        return rc;
+        destroy_local = 1;
     }
-    size_t sz = 0;
-    if (pthread_attr_getstacksize(attr, &sz) == 0 && sz < min_stack) {
-        pthread_attr_t copy = *attr;
-        pthread_attr_setstacksize(&copy, min_stack);
-        return pthread_create(thread, &copy, start_routine, arg);
+    if (sz < min_stack) sz = min_stack;
+    if (g_host && g_host->high_rooms && sz > max_stack) sz = max_stack;
+    pthread_attr_setstacksize(&local, sz);
+    int rc = pthread_create(thread, &local, start_routine, arg);
+    if (rc == EAGAIN || rc == ENOMEM) {
+        const size_t fallbacks[] = {1u << 20, 512u << 10};
+        for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+            if (fallbacks[i] >= sz) continue;
+            pthread_attr_setstacksize(&local, fallbacks[i]);
+            rc = pthread_create(thread, &local, start_routine, arg);
+            if (rc != EAGAIN && rc != ENOMEM) break;
+        }
     }
-    return pthread_create(thread, attr, start_routine, arg);
+    if (destroy_local) pthread_attr_destroy(&local);
+    return rc;
 }
 
 static int rt_getrlimit(int resource, struct rlimit *rlp) {
