@@ -87,6 +87,44 @@ enum HengeLog {
         installCrashHandlers()
         logBanner()
         replayPreviousNativeLog()
+        replayGuestCrashReports()
+    }
+
+    /// Bring forward crash reports written by guest apps themselves.
+    ///
+    /// A Mac app that installs its own SIGSEGV handler (Blender does, via signal(3)) replaces Henge's
+    /// crash handler and writes its own symbolicated report into the app container's tmp directory
+    /// before re-raising. That file is not reachable from the share sheet, so read the newest
+    /// "*.crash.txt" reports into idream.log and rename them so they are only reported once.
+    private static func replayGuestCrashReports() {
+        let fm = FileManager.default
+        var dirs = [fm.temporaryDirectory]
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first { dirs.append(docs) }
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
+        var found: [(url: URL, date: Date)] = []
+        for dir in dirs {
+            let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys,
+                                                     options: [.skipsHiddenFiles])) ?? []
+            for url in items where url.lastPathComponent.lowercased().hasSuffix(".crash.txt") {
+                let values = try? url.resourceValues(forKeys: Set(keys))
+                guard values?.isRegularFile != false else { continue }
+                found.append((url, values?.contentModificationDate ?? .distantPast))
+            }
+        }
+        guard !found.isEmpty else { return }
+        let fmt = ISO8601DateFormatter()
+        for item in found.sorted(by: { $0.date > $1.date }).prefix(3) {
+            guard let data = try? Data(contentsOf: item.url), !data.isEmpty else { continue }
+            let text = String(decoding: data.suffix(96 * 1024), as: UTF8.self)
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false).suffix(200)
+            log("prev", "---- guest crash report \(item.url.lastPathComponent), written \(fmt.string(from: item.date)) ----")
+            for line in lines { log("prev", String(line)) }
+            log("prev", "---- end of \(item.url.lastPathComponent) ----")
+            let reported = item.url.deletingLastPathComponent()
+                .appendingPathComponent(item.url.lastPathComponent + ".reported")
+            try? fm.removeItem(at: reported)
+            try? fm.moveItem(at: item.url, to: reported)
+        }
     }
 
     /// Put the last run's native output into this run's log.

@@ -133,12 +133,14 @@ static NSString *nib_string(Nib *nib, int64_t obj) {
 }
 
 /* The class name a nib's custom object stands for ("NSApplication" for the file's owner of a main nib).
-   Some nibs encode custom delegates directly under their class name rather than wrapping them in NSCustomObject. */
+   Both NSCustomObject and NSClassSwapper (Interface Builder's placeholder for a class that was not present
+   when the nib was compiled) keep the real class name as an NSString under "NSClassName". Nibs that encode
+   custom delegates directly under their class name are returned as-is. */
 static NSString *custom_class(Nib *nib, int64_t obj) {
     if (obj < 0) return nil;
     NSString *cls = nib_class(nib, (uint32_t)obj);
     if (!cls.length) return nil;
-    if ([cls isEqualToString:@"NSCustomObject"]) {
+    if ([cls isEqualToString:@"NSCustomObject"] || [cls isEqualToString:@"NSClassSwapper"]) {
         return nib_string(nib, nib_ref(nib, (uint32_t)obj, @"NSClassName"));
     }
     return cls;
