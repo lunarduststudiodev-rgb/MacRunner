@@ -1722,12 +1722,11 @@ static void compat_scan_bind_stream(const uint8_t *p, const uint8_t *end, Compat
         case BIND_OPCODE_DO_BIND:
             if (sym) compat_check_import(g, deps, ndeps, ordinal, sym, weak);
             break;
-        case BIND_OPCODE_DO_BIND_ADDEND_ULEB:
-            (void)compat_uleb(&p, end);
+        case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
             if (sym) compat_check_import(g, deps, ndeps, ordinal, sym, weak);
+            (void)compat_uleb(&p, end);
             break;
-        case BIND_OPCODE_DO_BIND_ADDEND_SLEW:
-            (void)compat_sleb(&p, end);
+        case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
             if (sym) compat_check_import(g, deps, ndeps, ordinal, sym, weak);
             break;
         case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
