@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -85,6 +86,12 @@ static TlImage *g_ns_main[TL_MAX_NS]; /* each namespace's executable */
 static int g_loading_ns;              /* the namespace being loaded and bound (under g_lock) */
 static TlImage *main_of(int ns) { return ns >= 0 && ns < TL_MAX_NS ? g_ns_main[ns] : NULL; }
 
+typedef struct TlKqWatch {
+    int kq;
+    uint64_t udata;
+    int is64;
+} TlKqWatch;
+
 /* A process started inside the app (processes as threads). */
 typedef struct TlProc {
     int ns, parent_ns;
@@ -96,6 +103,8 @@ typedef struct TlProc {
     int done, status, kill_requested;
     void *exit_watchers[16]; /* dispatch sources standing in for DISPATCH_SOURCE_TYPE_PROC on this pid */
     int nexit_watchers;
+    TlKqWatch kq_watchers[16]; /* kqueue EVFILT_USER proxies standing in for EVFILT_PROC on this pid */
+    int nkq_watchers;
 } TlProc;
 static TlProc *g_procs[TL_MAX_NS];
 static int g_main_argc; /* the program's own arguments (not its host's), once its main runs */
@@ -3318,6 +3327,8 @@ static int is_guest_program(const char *path) {
 }
 
 static void proc_finish(TlProc *p, int status) {
+    TlKqWatch kqs[16];
+    int nkq = 0;
     pthread_mutex_lock(&g_proc_lock);
     if (p->done) { /* already ended for its parent (SIGKILL): its thread has now ended too */
         pthread_mutex_unlock(&g_proc_lock);
@@ -3327,11 +3338,30 @@ static void proc_finish(TlProc *p, int status) {
     p->done = 1;
     int n = p->nexit_watchers;
     p->nexit_watchers = 0;
+    nkq = p->nkq_watchers;
+    if (nkq > 0) memcpy(kqs, p->kq_watchers, (size_t)nkq * sizeof(TlKqWatch));
+    p->nkq_watchers = 0;
     pthread_cond_broadcast(&g_proc_cond);
     pthread_mutex_unlock(&g_proc_lock);
     for (int i = 0; i < n; i++) {
         dispatch_source_merge_data((dispatch_source_t)p->exit_watchers[i], DISPATCH_PROC_EXIT);
         dispatch_release((dispatch_source_t)p->exit_watchers[i]);
+    }
+    for (int i = 0; i < nkq; i++) {
+        if (kqs[i].is64) {
+            struct kevent64_s ev = {0};
+            ev.ident = (uint64_t)(uint32_t)p->pid;
+            ev.filter = EVFILT_USER;
+            ev.flags = EV_ADD | EV_ENABLE | EV_CLEAR;
+            ev.fflags = NOTE_TRIGGER;
+            ev.udata = kqs[i].udata;
+            kevent64(kqs[i].kq, &ev, 1, NULL, 0, 0, NULL);
+        } else {
+            struct kevent ev = {0};
+            EV_SET(&ev, (uintptr_t)(uint32_t)p->pid, EVFILT_USER, EV_ADD | EV_ENABLE | EV_CLEAR, NOTE_TRIGGER, 0,
+                   (void *)(uintptr_t)kqs[i].udata);
+            kevent(kqs[i].kq, &ev, 1, NULL, 0, NULL);
+        }
     }
     if (!getenv("TL_NO_SIGCHLD")) kill(getpid(), SIGCHLD); /* as the kernel tells a parent (libuv reaps its children on it) */
 }
@@ -3357,6 +3387,147 @@ static dispatch_source_t rt_dispatch_source_create(dispatch_source_type_t type, 
         }
     }
     return dispatch_source_create(type, handle, mask, queue);
+}
+
+/* Same for kqueue EVFILT_PROC watches (libuv / Chromium / Node.js): fake in-process PIDs do not exist in XNU, so
+   the kernel would immediately return ESRCH/NOTE_EXIT, tricking the parent into calling blocking waitpid() on a
+   still-running daemon child. Proxy EVFILT_PROC on fake PIDs via EVFILT_USER triggered by proc_finish(). */
+static int rt_kq_register_proc(TlProc *p, int kq, uint64_t udata, int is64, int del) {
+    int already_done = 0;
+    pthread_mutex_lock(&g_proc_lock);
+    if (del) {
+        for (int i = 0; i < p->nkq_watchers; i++) {
+            if (p->kq_watchers[i].kq == kq) {
+                p->kq_watchers[i] = p->kq_watchers[--p->nkq_watchers];
+                break;
+            }
+        }
+    } else if (p->done) {
+        already_done = 1;
+    } else {
+        int found = 0;
+        for (int i = 0; i < p->nkq_watchers; i++) {
+            if (p->kq_watchers[i].kq == kq) {
+                p->kq_watchers[i].udata = udata;
+                p->kq_watchers[i].is64 = is64;
+                found = 1;
+                break;
+            }
+        }
+        if (!found && p->nkq_watchers < 16) {
+            p->kq_watchers[p->nkq_watchers++] = (TlKqWatch){kq, udata, is64};
+        }
+    }
+    pthread_mutex_unlock(&g_proc_lock);
+    return already_done;
+}
+
+static int rt_kevent(int kq, const struct kevent *changelist, int nchanges, struct kevent *eventlist, int nevents,
+                     const struct timespec *timeout) {
+    int has_fake = 0;
+    if (changelist && nchanges > 0) {
+        for (int i = 0; i < nchanges; i++) {
+            if (changelist[i].filter == EVFILT_PROC && changelist[i].ident <= 0x7FFFFFFFull &&
+                proc_of_pid((pid_t)changelist[i].ident)) {
+                has_fake = 1;
+                break;
+            }
+        }
+    }
+    int rc;
+    if (!has_fake) {
+        rc = kevent(kq, changelist, nchanges, eventlist, nevents, timeout);
+    } else {
+        struct kevent *mods = malloc((size_t)nchanges * sizeof(*mods));
+        if (!mods) return kevent(kq, changelist, nchanges, eventlist, nevents, timeout);
+        memcpy(mods, changelist, (size_t)nchanges * sizeof(*mods));
+        for (int i = 0; i < nchanges; i++) {
+            if (mods[i].filter == EVFILT_PROC && mods[i].ident <= 0x7FFFFFFFull) {
+                TlProc *p = proc_of_pid((pid_t)mods[i].ident);
+                if (p) {
+                    int del = (mods[i].flags & EV_DELETE) != 0;
+                    int done = rt_kq_register_proc(p, kq, (uint64_t)(uintptr_t)mods[i].udata, 0, del);
+                    mods[i].filter = EVFILT_USER;
+                    mods[i].data = 0;
+                    if (del) {
+                        mods[i].fflags = 0;
+                    } else {
+                        mods[i].flags = (uint16_t)(EV_ADD | EV_ENABLE | EV_CLEAR | (mods[i].flags & (EV_ONESHOT | EV_DISPATCH)));
+                        mods[i].fflags = done ? NOTE_TRIGGER : 0;
+                    }
+                }
+            }
+        }
+        rc = kevent(kq, mods, nchanges, eventlist, nevents, timeout);
+        free(mods);
+    }
+    if (rc > 0 && eventlist) {
+        for (int i = 0; i < rc; i++) {
+            if (eventlist[i].filter == EVFILT_USER && eventlist[i].ident <= 0x7FFFFFFFull) {
+                TlProc *p = proc_of_pid((pid_t)eventlist[i].ident);
+                if (p) {
+                    eventlist[i].filter = EVFILT_PROC;
+                    eventlist[i].fflags = NOTE_EXIT;
+                    eventlist[i].data = W_EXITCODE(p->status, 0);
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+static int rt_kevent64(int kq, const struct kevent64_s *changelist, int nchanges, struct kevent64_s *eventlist, int nevents,
+                       unsigned int flags, const struct timespec *timeout) {
+    int has_fake = 0;
+    if (changelist && nchanges > 0) {
+        for (int i = 0; i < nchanges; i++) {
+            if (changelist[i].filter == EVFILT_PROC && changelist[i].ident <= 0x7FFFFFFFull &&
+                proc_of_pid((pid_t)changelist[i].ident)) {
+                has_fake = 1;
+                break;
+            }
+        }
+    }
+    int rc;
+    if (!has_fake) {
+        rc = kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+    } else {
+        struct kevent64_s *mods = malloc((size_t)nchanges * sizeof(*mods));
+        if (!mods) return kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+        memcpy(mods, changelist, (size_t)nchanges * sizeof(*mods));
+        for (int i = 0; i < nchanges; i++) {
+            if (mods[i].filter == EVFILT_PROC && mods[i].ident <= 0x7FFFFFFFull) {
+                TlProc *p = proc_of_pid((pid_t)mods[i].ident);
+                if (p) {
+                    int del = (mods[i].flags & EV_DELETE) != 0;
+                    int done = rt_kq_register_proc(p, kq, mods[i].udata, 1, del);
+                    mods[i].filter = EVFILT_USER;
+                    mods[i].data = 0;
+                    if (del) {
+                        mods[i].fflags = 0;
+                    } else {
+                        mods[i].flags = (uint16_t)(EV_ADD | EV_ENABLE | EV_CLEAR | (mods[i].flags & (EV_ONESHOT | EV_DISPATCH)));
+                        mods[i].fflags = done ? NOTE_TRIGGER : 0;
+                    }
+                }
+            }
+        }
+        rc = kevent64(kq, mods, nchanges, eventlist, nevents, flags, timeout);
+        free(mods);
+    }
+    if (rc > 0 && eventlist) {
+        for (int i = 0; i < rc; i++) {
+            if (eventlist[i].filter == EVFILT_USER && eventlist[i].ident <= 0x7FFFFFFFull) {
+                TlProc *p = proc_of_pid((pid_t)eventlist[i].ident);
+                if (p) {
+                    eventlist[i].filter = EVFILT_PROC;
+                    eventlist[i].fflags = NOTE_EXIT;
+                    eventlist[i].data = W_EXITCODE(p->status, 0);
+                }
+            }
+        }
+    }
+    return rc;
 }
 
 static void *proc_thread(void *arg) {
@@ -5402,6 +5573,8 @@ void *tl_runtime_lookup(const char *sym) {
             {"_bootstrap_look_up", (void *)rt_bootstrap_look_up}, {"_bootstrap_register", (void *)rt_bootstrap_register},
             {"_audit_token_to_pid", (void *)rt_audit_token_to_pid},
             {"_dispatch_source_create", (void *)rt_dispatch_source_create},
+            {"_kevent", (void *)rt_kevent},
+            {"_kevent64", (void *)rt_kevent64},
             {"_task_set_exception_ports", (void *)rt_task_set_exception_ports},
             {"_posix_spawn_file_actions_adddup2", (void *)rt_posix_spawn_file_actions_adddup2},
             {"_posix_spawn_file_actions_destroy", (void *)rt_posix_spawn_file_actions_destroy},
