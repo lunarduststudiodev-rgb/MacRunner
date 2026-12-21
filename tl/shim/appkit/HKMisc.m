@@ -1943,6 +1943,109 @@ static id hk_panel_top_view_controller(void) {
 + (instancetype)savePanel { return [[self alloc] init]; }
 - (NSURL *)URL { return _pickedURL; }
 
+#if !TARGET_OS_OSX
+static NSString *hk_default_save_ext(NSSavePanel *panel) {
+    if (panel.allowedContentTypes.count > 0) {
+        id first = panel.allowedContentTypes.firstObject;
+        if ([first respondsToSelector:@selector(preferredFilenameExtension)]) {
+            NSString *ext = [first preferredFilenameExtension];
+            if (ext.length) return ext;
+        }
+    }
+    if (panel.allowedFileTypes.count > 0) {
+        id first = panel.allowedFileTypes.firstObject;
+        if ([first isKindOfClass:[NSString class]] && ((NSString *)first).length > 0) {
+            NSString *s = (NSString *)first;
+            if ([s hasPrefix:@"."]) s = [s substringFromIndex:1];
+            if ([s rangeOfString:@"."].location == NSNotFound) return s;
+            UTType *ut = [UTType typeWithIdentifier:s];
+            if (ut.preferredFilenameExtension.length) return ut.preferredFilenameExtension;
+        }
+    }
+    return nil;
+}
+
+- (void)hk_promptSaveFilenameInFolder:(NSURL *)folderURL completion:(void (^)(NSModalResponse))handler {
+    NSString *defaultExt = hk_default_save_ext(self);
+    NSString *defaultName = self.nameFieldStringValue.length ? self.nameFieldStringValue : @"Untitled";
+    if (defaultExt.length && defaultName.pathExtension.length == 0) {
+        defaultName = [defaultName stringByAppendingPathExtension:defaultExt];
+    }
+
+    Class alertCls = objc_getClass("UIAlertController");
+    Class actionCls = objc_getClass("UIAlertAction");
+    if (!alertCls || !actionCls) {
+        self.nameFieldStringValue = defaultName;
+        self->_pickedURL = [folderURL URLByAppendingPathComponent:defaultName];
+        self->_pickedURLs = self->_pickedURL ? @[self->_pickedURL] : @[];
+        hk_log("%s: picked %s", object_getClassName(self), self->_pickedURL.path.UTF8String ?: "?");
+        if (handler) handler(1);
+        return;
+    }
+
+    NSString *title = self.title.length ? self.title : @"Save As";
+    NSString *folderName = folderURL.lastPathComponent.length ? folderURL.lastPathComponent : folderURL.path;
+    NSString *msg = self.message.length ? self.message : [NSString stringWithFormat:@"Enter a file name to save in “%@”.", folderName ?: @"Folder"];
+    id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
+        alertCls, sel_registerName("alertControllerWithTitle:message:preferredStyle:"), title, msg, 1);
+
+    ((void (*)(id, SEL, void (^)(id)))objc_msgSend)(alert, sel_registerName("addTextFieldWithConfigurationHandler:"), ^(id tf) {
+        ((void (*)(id, SEL, id))objc_msgSend)(tf, sel_registerName("setText:"), defaultName);
+        ((void (*)(id, SEL, id))objc_msgSend)(tf, sel_registerName("setPlaceholder:"), @"File name");
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(tf, sel_registerName("setClearButtonMode:"), 1);
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(tf, sel_registerName("setAutocorrectionType:"), 1);
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(tf, sel_registerName("setAutocapitalizationType:"), 0);
+    });
+
+    id cancelAction = ((id (*)(id, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
+        actionCls, sel_registerName("actionWithTitle:style:handler:"), @"Cancel", 1, ^(id a) {
+            (void)a;
+            [folderURL stopAccessingSecurityScopedResource];
+            self->_pickedURL = nil;
+            self->_pickedURLs = @[];
+            if (handler) handler(0);
+        });
+
+    NSString *saveTitle = self.prompt.length ? self.prompt : @"Save";
+    __weak id weakAlert = alert;
+    id saveAction = ((id (*)(id, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
+        actionCls, sel_registerName("actionWithTitle:style:handler:"), saveTitle, 0, ^(id a) {
+            (void)a;
+            id strongAlert = weakAlert;
+            NSArray *fields = strongAlert ? ((id (*)(id, SEL))objc_msgSend)(strongAlert, sel_registerName("textFields")) : nil;
+            id tf = fields.firstObject;
+            NSString *entered = tf ? ((id (*)(id, SEL))objc_msgSend)(tf, sel_registerName("text")) : nil;
+            entered = [entered stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (entered.length == 0) entered = defaultName;
+            entered = [entered stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
+            if (defaultExt.length && entered.pathExtension.length == 0) {
+                entered = [entered stringByAppendingPathExtension:defaultExt];
+            }
+            self.nameFieldStringValue = entered;
+            self->_pickedURL = [folderURL URLByAppendingPathComponent:entered];
+            self->_pickedURLs = self->_pickedURL ? @[self->_pickedURL] : @[];
+            hk_log("%s: picked %s", object_getClassName(self), self->_pickedURL.path.UTF8String ?: "?");
+            if (handler) handler(1);
+        });
+
+    ((void (*)(id, SEL, id))objc_msgSend)(alert, sel_registerName("addAction:"), cancelAction);
+    ((void (*)(id, SEL, id))objc_msgSend)(alert, sel_registerName("addAction:"), saveAction);
+    ((void (*)(id, SEL, id))objc_msgSend)(alert, sel_registerName("setPreferredAction:"), saveAction);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        id presenter = hk_panel_top_view_controller();
+        if (!presenter) {
+            self.nameFieldStringValue = defaultName;
+            self->_pickedURL = [folderURL URLByAppendingPathComponent:defaultName];
+            self->_pickedURLs = self->_pickedURL ? @[self->_pickedURL] : @[];
+            if (handler) handler(1);
+            return;
+        }
+        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(presenter, sel_registerName("presentViewController:animated:completion:"), alert, YES, nil);
+    });
+}
+#endif
+
 - (void)hk_presentPickerWithTypes:(NSArray<UTType *> *)types
                   allowMultiple:(BOOL)allowMultiple
                       savePanel:(BOOL)isSave
@@ -1978,13 +2081,11 @@ static id hk_panel_top_view_controller(void) {
         }
         for (NSURL *u in urls) [u startAccessingSecurityScopedResource];
         if (isSave) {
-            NSString *name = self.nameFieldStringValue.length ? self.nameFieldStringValue : @"Untitled";
-            self->_pickedURL = [urls.firstObject URLByAppendingPathComponent:name];
-            self->_pickedURLs = self->_pickedURL ? @[self->_pickedURL] : @[];
-        } else {
-            self->_pickedURLs = [urls copy];
-            self->_pickedURL = urls.firstObject;
+            [self hk_promptSaveFilenameInFolder:urls.firstObject completion:handler];
+            return;
         }
+        self->_pickedURLs = [urls copy];
+        self->_pickedURL = urls.firstObject;
         hk_log("%s: picked %s", object_getClassName(self), self->_pickedURL.path.UTF8String ?: "?");
         if (handler) handler(1); /* NSModalResponseOK */
     };
