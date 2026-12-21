@@ -1121,3 +1121,129 @@ struct MacAppScreen: View {
         status = ""
     }
 }
+
+private struct MacSaveFilenamePromptView: View {
+    let title: String
+    let folderName: String
+    let saveLabel: String
+    @State var filename: String
+    let onCancel: () -> Void
+    let onSave: (String) -> Void
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .onTapGesture { onCancel() }
+
+            VStack(alignment: .leading, spacing: 14) {
+                Text(title)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                if !folderName.isEmpty {
+                    Text("Folder: \(folderName)")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                TextField("File name", text: $filename)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.done)
+                    .focused($isFocused)
+                    .onSubmit { onSave(filename) }
+
+                HStack(spacing: 12) {
+                    Spacer()
+                    Button("Cancel", role: .cancel) {
+                        onCancel()
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button(saveLabel) {
+                        onSave(filename)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 380)
+            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+            .padding(24)
+        }
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                isFocused = true
+            }
+        }
+    }
+}
+
+private func macRunnerTopViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let activeScene = scenes.first(where: { $0.activationState == .foregroundActive })
+        ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+        ?? scenes.first
+    let keyWin = activeScene?.windows.first(where: { $0.isKeyWindow })
+        ?? activeScene?.windows.first(where: { !$0.isHidden })
+    var vc = keyWin?.rootViewController
+    while let presented = vc?.presentedViewController, !presented.isBeingDismissed {
+        vc = presented
+    }
+    return vc
+}
+
+@_cdecl("henge_ios_prompt_save_filename")
+public func henge_ios_prompt_save_filename(
+    _ titlePtr: UnsafePointer<CChar>?,
+    _ folderPtr: UnsafePointer<CChar>?,
+    _ defaultNamePtr: UnsafePointer<CChar>?,
+    _ saveLabelPtr: UnsafePointer<CChar>?,
+    _ callback: @escaping @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Void,
+    _ context: UnsafeMutableRawPointer?
+) {
+    let title = titlePtr.map { String(cString: $0) } ?? "Save As"
+    let folder = folderPtr.map { String(cString: $0) } ?? ""
+    let defaultName = defaultNamePtr.map { String(cString: $0) } ?? "Untitled"
+    let saveLabel = saveLabelPtr.map { String(cString: $0) } ?? "Save"
+
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        guard let presenter = macRunnerTopViewController() else {
+            defaultName.withCString { callback($0, context) }
+            return
+        }
+        var completed = false
+        var hostRef: UIHostingController<MacSaveFilenamePromptView>?
+        let finish: (String?) -> Void = { result in
+            guard !completed else { return }
+            completed = true
+            hostRef?.dismiss(animated: false) {
+                if let result {
+                    result.withCString { callback($0, context) }
+                } else {
+                    callback(nil, context)
+                }
+            }
+        }
+        let view = MacSaveFilenamePromptView(
+            title: title,
+            folderName: folder,
+            saveLabel: saveLabel,
+            filename: defaultName,
+            onCancel: { finish(nil) },
+            onSave: { name in finish(name) }
+        )
+        let host = UIHostingController(rootView: view)
+        host.modalPresentationStyle = .overFullScreen
+        host.view.backgroundColor = .clear
+        hostRef = host
+        presenter.present(host, animated: false)
+    }
+}
+
