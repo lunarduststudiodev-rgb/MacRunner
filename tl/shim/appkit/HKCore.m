@@ -919,6 +919,7 @@ static void restack(void) {
         if (![out containsObject:w]) [out addObject:w];
     [g_windows setArray:out];
 }
+- (BOOL)isResizable { return (_styleMask & NSWindowStyleMaskResizable) != 0; }
 - (void)setMovable:(BOOL)flag { (void)flag; }
 - (void)hk_show {
     BOOL was = _visible;

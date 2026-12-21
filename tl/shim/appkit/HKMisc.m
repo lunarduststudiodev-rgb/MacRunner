@@ -95,9 +95,27 @@ CURSOR(_windowResizeEastCursor, 8, 8) CURSOR(_windowResizeWestCursor, 8, 8)
 CURSOR(_windowResizeNorthEastCursor, 8, 8) CURSOR(_windowResizeNorthWestCursor, 8, 8)
 CURSOR(_windowResizeSouthEastCursor, 8, 8) CURSOR(_windowResizeSouthWestCursor, 8, 8)
 CURSOR(_helpCursor, 4, 4) CURSOR(_zoomInCursor, 8, 8) CURSOR(_zoomOutCursor, 8, 8)
-CURSOR(_busyButClickableCursor, 4, 4) CURSOR(_copyDragCursor, 4, 4) CURSOR(_moveCursor, 8, 8)
+CURSOR(_busyButClickableCursor, 4, 4) CURSOR(busyButClickableCursor, 4, 4)
+CURSOR(_copyDragCursor, 4, 4) CURSOR(_moveCursor, 8, 8)
 CURSOR(_notAllowedCursor, 4, 4)
 #undef CURSOR
+#if TARGET_OS_IPHONE
+static id (*g_orig_dict_with_file)(id, SEL, NSString *);
+static id hk_dict_with_file(id self, SEL _cmd, NSString *path) {
+    id res = g_orig_dict_with_file ? g_orig_dict_with_file(self, _cmd, path) : nil;
+    if (!res && path && [path containsString:@"HIServices.framework/Versions/A/Resources/cursors/"]) {
+        return @{ @"hotx": @(8.0), @"hoty": @(8.0) };
+    }
+    return res;
+}
+__attribute__((constructor)) static void hk_install_cursor_plist_fallback(void) {
+    Method m = class_getClassMethod([NSDictionary class], @selector(dictionaryWithContentsOfFile:));
+    if (m) {
+        g_orig_dict_with_file = (id (*)(id, SEL, NSString *))method_getImplementation(m);
+        method_setImplementation(m, (IMP)hk_dict_with_file);
+    }
+}
+#endif
 + (NSCursor *)columnResizeCursorInDirections:(NSUInteger)directions { return [self columnResizeCursor]; }
 + (NSCursor *)rowResizeCursorInDirections:(NSUInteger)directions { return [self rowResizeCursor]; }
 + (NSCursor *)frameResizeCursorFromPosition:(NSUInteger)position inDirections:(NSUInteger)directions {
