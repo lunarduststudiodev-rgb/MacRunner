@@ -54,7 +54,7 @@ struct MacRunnerApp: App {
         var rl = rlimit()
         if getrlimit(RLIMIT_NOFILE, &rl) == 0 {
             let target: rlim_t = 4096
-            let desired = rl.rlim_max == RLIM_INFINITY ? target : min(target, rl.rlim_max)
+            let desired = min(target, rl.rlim_max)
             if rl.rlim_cur < desired {
                 var updated = rlimit(rlim_cur: desired, rlim_max: rl.rlim_max)
                 if setrlimit(RLIMIT_NOFILE, &updated) == 0 {
