@@ -5573,8 +5573,8 @@ static int rt_sigaction(int sig, const struct sigaction *act, struct sigaction *
 /* signal(3) is sigaction(2)'s older face: protect the same handlers when a guest runtime installs one (Blender's
    crash handler takes SIGSEGV this way; its own backtrace died half-written, Henge's handler logs the frames). */
 static void (*rt_signal(int sig, void (*func)(int)))(int) {
-    int ns = ns_of(__builtin_return_address(0));
-    if (ns > 0 && func) {
+    /* Any guest image (ns 0 is the main app; 1.. are helpers): keep Henge's crash handlers for the fatal signals. */
+    if (tl_image_containing(__builtin_return_address(0)) != NULL) {
         switch (sig) {
         case SIGTRAP:
         case SIGBUS:

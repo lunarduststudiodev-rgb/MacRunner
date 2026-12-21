@@ -12,6 +12,8 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <TargetConditionals.h>
+#include "HKMetallib.h"
+#include "../../loader/tl_loader.h"
 #if TARGET_OS_IPHONE
 #include <stdio.h>
 #import <QuartzCore/QuartzCore.h>
@@ -998,23 +1000,99 @@ static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, N
                          [NSString stringWithFormat:@"(%lu chars)", (unsigned long)src.length]);
     return r;
 }
+static int hk_ms_guest_caller(void *ra) { return tl_image_containing(ra) != NULL; }
+
+static NSMutableData *hk_ms_dispatch_copy(dispatch_data_t data) {
+    if (!data) return nil;
+    const void *ptr = NULL;
+    size_t len = 0;
+    dispatch_data_t map = dispatch_data_create_map(data, &ptr, &len);
+    if (!map) return nil;
+    NSMutableData *copy = (ptr && len) ? [NSMutableData dataWithBytes:ptr length:len] : [NSMutableData data];
+    (void)map;
+    return copy;
+}
+
+/* A macOS metallib (or one from a newer SDK than this Metal loads) relabelled as an iOS 17 library (HKMetallib.m,
+   Henge's devices/metallib.c): header and function tags, and each function's bitcode target triple and hash.
+   Stage 2 handles macOS 15/AIR 2.7 libraries; stage 3 also lowers the AIR and Metal version metadata. */
+static id hk_ms_libdata_relabelled(id self, NSData *bytes, NSError **out_err, int *out_stage) {
+    if (!g_hk_oLibData || !bytes) return nil;
+    SEL sel = NSSelectorFromString(@"newLibraryWithData:error:");
+    for (int stage = 2; stage <= 3; stage++) {
+        NSMutableData *try = [bytes mutableCopy];
+        const char *why = NULL;
+        int changed = hv_metallib_relabel(try.mutableBytes, try.length, stage, &why);
+        if (changed <= 0) {
+            if (stage == 2)
+                fprintf(stderr, "[HKMetal] metallib relabel stage 2 skipped: %s\n", why ? why : "not a macOS metallib");
+            continue;
+        }
+        NSError *e = nil;
+        dispatch_data_t dd = dispatch_data_create(try.bytes, try.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        id lib = g_hk_oLibData(self, sel, dd, &e);
+        if (lib) {
+            if (out_stage) *out_stage = stage;
+            return lib;
+        }
+        fprintf(stderr, "[HKMetal] metallib relabel stage %d load failed: %s\n", stage,
+                e.localizedDescription.UTF8String ?: "?");
+        if (out_err) *out_err = e;
+    }
+    return nil;
+}
+
 static id hk_ms_libFile(id self, SEL c, NSString *path, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_libFile(id self, SEL c, NSString *path, NSError **err) {
-    id r = g_hk_oLibFile ? g_hk_oLibFile(self, c, path, err) : nil;
-    hk_ms_report_library("newLibraryWithFile", r, r || !err ? nil : *err, path);
+    NSError *e = nil;
+    id r = g_hk_oLibFile ? g_hk_oLibFile(self, c, path, &e) : nil;
+    int stage = 0;
+    if (!r && path && hk_ms_guest_caller(__builtin_return_address(0))) {
+        NSData *bytes = [NSData dataWithContentsOfFile:path];
+        if (bytes) r = hk_ms_libdata_relabelled(self, bytes, &e, &stage);
+    }
+    if (!r && err) *err = e;
+    if (r)
+        hk_ms_report_library("newLibraryWithFile", r, nil,
+                             stage ? [NSString stringWithFormat:@"%@ (relabelled for iOS, stage %d)", path, stage] : path);
+    else
+        hk_ms_report_library("newLibraryWithFile", nil, e, path);
     return r;
 }
 static id hk_ms_libURL(id self, SEL c, NSURL *url, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_libURL(id self, SEL c, NSURL *url, NSError **err) {
-    id r = g_hk_oLibURL ? g_hk_oLibURL(self, c, url, err) : nil;
-    hk_ms_report_library("newLibraryWithURL", r, r || !err ? nil : *err, url.path ?: url.absoluteString);
+    NSError *e = nil;
+    id r = g_hk_oLibURL ? g_hk_oLibURL(self, c, url, &e) : nil;
+    int stage = 0;
+    if (!r && url && hk_ms_guest_caller(__builtin_return_address(0))) {
+        NSData *bytes = [NSData dataWithContentsOfURL:url];
+        if (bytes) r = hk_ms_libdata_relabelled(self, bytes, &e, &stage);
+    }
+    NSString *detail = url.path ?: url.absoluteString;
+    if (!r && err) *err = e;
+    if (r)
+        hk_ms_report_library("newLibraryWithURL", r, nil,
+                             stage ? [NSString stringWithFormat:@"%@ (relabelled for iOS, stage %d)", detail, stage] : detail);
+    else
+        hk_ms_report_library("newLibraryWithURL", nil, e, detail);
     return r;
 }
 static id hk_ms_libData(id self, SEL c, dispatch_data_t data, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_libData(id self, SEL c, dispatch_data_t data, NSError **err) {
-    id r = g_hk_oLibData ? g_hk_oLibData(self, c, data, err) : nil;
-    hk_ms_report_library("newLibraryWithData", r, r || !err ? nil : *err,
-                         [NSString stringWithFormat:@"(%zu bytes)", data ? dispatch_data_get_size(data) : 0]);
+    NSError *e = nil;
+    size_t len = data ? dispatch_data_get_size(data) : 0;
+    id r = g_hk_oLibData ? g_hk_oLibData(self, c, data, &e) : nil;
+    int stage = 0;
+    if (!r && data && hk_ms_guest_caller(__builtin_return_address(0))) {
+        NSMutableData *bytes = hk_ms_dispatch_copy(data);
+        if (bytes.length >= 88) r = hk_ms_libdata_relabelled(self, bytes, &e, &stage);
+    }
+    if (!r && err) *err = e;
+    if (r)
+        hk_ms_report_library("newLibraryWithData", r, nil,
+                             [NSString stringWithFormat:@"(%zu bytes%s)", len, stage ? ", relabelled for iOS" : ""]);
+    else
+        hk_ms_report_library("newLibraryWithData", nil, e, [NSString stringWithFormat:@"(%zu bytes)", len]);
     return r;
 }
 static id hk_ms_libDesc(id self, SEL c, id d, NSError **err) NS_RETURNS_RETAINED;
