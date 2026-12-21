@@ -2824,6 +2824,8 @@ static void run_initializers(TlImage *im) {
 static TlImage *g_pending[512];
 static int g_npending;
 
+static void *room_place_file(int fd, size_t len);
+
 static TlImage *load_one(const char *path, char *err, size_t errlen) {
     for (TlImage *im = g_images; im; im = im->next)
         if (!strcmp(im->path, path) && im->ns == g_loading_ns) return im;
@@ -2833,12 +2835,26 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     im->dir = strdup(path);
     char *slash = strrchr(im->dir, '/');
     if (slash) *slash = 0;
-    im->fd = open(path, O_RDONLY);
-    struct stat st;
-    if (im->fd < 0 || fstat(im->fd, &st)) { set_err(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
-    im->maplen = (size_t)st.st_size;
-    im->map = mmap(NULL, im->maplen, PROT_READ, MAP_PRIVATE, im->fd, 0);
-    if (im->map == MAP_FAILED) { set_err(err, errlen, "cannot read %s", path); return NULL; }
+    /* Reuse the read-only file mapping if another namespace already mapped this exact path. */
+    for (TlImage *other = g_images; other; other = other->next) {
+        if (other->path && !strcmp(other->path, path) && other->map && other->map != MAP_FAILED && other->maplen > 0) {
+            im->fd = -1;
+            im->map = other->map;
+            im->maplen = other->maplen;
+            break;
+        }
+    }
+    if (!im->map) {
+        im->fd = open(path, O_RDONLY);
+        struct stat st;
+        if (im->fd < 0 || fstat(im->fd, &st)) { set_err(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
+        im->maplen = (size_t)st.st_size;
+        im->map = mmap(NULL, im->maplen, PROT_READ, MAP_PRIVATE, im->fd, 0);
+        if (im->map == MAP_FAILED && g_host && g_host->high_rooms) {
+            im->map = room_place_file(im->fd, im->maplen);
+        }
+        if (im->map == MAP_FAILED) { set_err(err, errlen, "cannot read %s: %s", path, strerror(errno)); return NULL; }
+    }
     if (parse(im, err, errlen) || map_segments(im, err, errlen)) return NULL;
     if (im->fmh->filetype == MH_EXECUTE && !main_of(im->ns)) {
         if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
@@ -4466,6 +4482,8 @@ static uint8_t *g_room_pools; /* where the first 32 GB block went: the next 16 G
    held room is full: their owners use them from the bottom, and reach their top half only past 8 GB. */
 static TlRoomUse g_room_spare[4];
 static int g_room_nspare;
+static TlRoomUse g_spare_used[64];
+static int g_nspare_used;
 static pthread_mutex_t g_room_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int room_held(uint8_t *at, size_t len) {
@@ -4587,19 +4605,17 @@ static void *room_place_prot(size_t len, int prot) {
                 at = map = c;
                 room_use(c, len);
             }
-        static TlRoomUse spare_used[16];
-        static int nspare_used;
         for (int z = 0; z < g_room_nspare && !at && len < ((size_t)4 << 30) && !slack; z++) {
             uint8_t *zlo = g_room_spare[z].at, *zhi = zlo + g_room_spare[z].len;
             size_t a = align > ((size_t)256 << 20) ? ((size_t)256 << 20) : align;
             if (len < ((size_t)256 << 20) && a > ((size_t)16 << 20)) a = (size_t)16 << 20;
             for (uint8_t *c = (uint8_t *)(((uintptr_t)zlo + a - 1) & ~(uintptr_t)(a - 1)); c + len <= zhi && !at; c += a) {
                 int clash = 0;
-                for (int i = 0; i < nspare_used && !clash; i++)
-                    clash = c < spare_used[i].at + spare_used[i].len && spare_used[i].at < c + len;
+                for (int i = 0; i < g_nspare_used && !clash; i++)
+                    clash = c < g_spare_used[i].at + g_spare_used[i].len && g_spare_used[i].at < c + len;
                 if (!clash) {
                     at = map = c;
-                    if (nspare_used < 16) spare_used[nspare_used++] = (TlRoomUse){c, len};
+                    if (g_nspare_used < 64) g_spare_used[g_nspare_used++] = (TlRoomUse){c, len};
                     how = " (over a big block's never-used top)";
                 }
             }
@@ -4642,6 +4658,34 @@ static void *room_place_prot(size_t len, int prot) {
         pthread_mutex_unlock(&g_room_lock);
     }
     return r == map ? at : NULL;
+}
+
+static void *room_place_file(int fd, size_t len) {
+    if (!g_host || !g_host->high_rooms || len == 0) return MAP_FAILED;
+    size_t mlen = (len + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
+    uint8_t *at = NULL;
+    pthread_mutex_lock(&g_room_lock);
+    for (int z = 0; z < g_room_nspare && !at; z++) {
+        uint8_t *zlo = g_room_spare[z].at, *zhi = zlo + g_room_spare[z].len;
+        size_t step = (size_t)1 << 20; /* 1 MB alignment */
+        for (uint8_t *c = (uint8_t *)(((uintptr_t)zlo + step - 1) & ~(uintptr_t)(step - 1)); c + mlen <= zhi && !at; c += step) {
+            int clash = 0;
+            for (int i = 0; i < g_nspare_used && !clash; i++)
+                clash = c < g_spare_used[i].at + g_spare_used[i].len && g_spare_used[i].at < c + mlen;
+            if (!clash) {
+                at = c;
+                if (g_nspare_used < 64) g_spare_used[g_nspare_used++] = (TlRoomUse){c, mlen};
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_room_lock);
+    if (!at) return MAP_FAILED;
+    void *r = mmap(at, len, PROT_READ, MAP_FIXED | MAP_PRIVATE, fd, 0);
+    if (r == at) {
+        tl_log("mapped image file (%.1f MB) at %p in held spare room", (double)len / (1 << 20), at);
+        return r;
+    }
+    return MAP_FAILED;
 }
 
 static int rt_munmap(void *addr, size_t len) {
