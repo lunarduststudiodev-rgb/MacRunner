@@ -218,10 +218,17 @@ enum HengeLog {
     /// guard in henge-ios-jit.c, which needs to step over an unserviced brk rather
     /// than treat it as fatal. Stealing them here would break JIT detection.
     /// SIGPIPE is already set to SIG_IGN in start() and must stay that way.
+    private static let altStackSize = 64 * 1024
+    private static let altStackBuf = UnsafeMutableRawPointer.allocate(byteCount: altStackSize, alignment: 16)
+
     private static func installCrashHandlers() {
+        var ss = stack_t(ss_sp: altStackBuf, ss_size: altStackSize, ss_flags: 0)
+        _ = sigaltstack(&ss, nil)
+
         let fatal: [Int32] = [SIGSEGV, SIGABRT, SIGILL, SIGFPE, SIGSYS]
         for sig in fatal {
-            signal(sig) { received in
+            var sa = sigaction()
+            sa.__sigaction_u.__sa_handler = { received in
                 // Async-signal-safe only: zero heap allocations, no locks.
                 let prefix: StaticString = "\n*** FATAL SIGNAL "
                 let suffix: StaticString = " -- process is dying ***\n--- backtrace ---\n"
@@ -258,6 +265,9 @@ enum HengeLog {
                 signal(received, SIG_DFL)
                 raise(received)
             }
+            sa.sa_flags = SA_ONSTACK
+            sigemptyset(&sa.sa_mask)
+            sigaction(sig, &sa, nil)
         }
         NSSetUncaughtExceptionHandler { ex in
             let line = "[crash] uncaught exception: \(ex.name.rawValue) -- \(ex.reason ?? "")\n\(ex.callStackSymbols.prefix(20).joined(separator: "\n"))\n"

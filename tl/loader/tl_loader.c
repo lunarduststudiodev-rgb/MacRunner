@@ -4980,9 +4980,29 @@ static char *rt_realpath(const char *path, char *out) {
     return r;
 }
 
+static int rt_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg) {
+    const size_t min_stack = 4u << 20; /* 4 MiB floor (iOS defaults to 512 KiB, too small for Rust/Tokio/TLS stacks) */
+    if (!attr) {
+        pthread_attr_t local;
+        pthread_attr_init(&local);
+        pthread_attr_setstacksize(&local, min_stack);
+        int rc = pthread_create(thread, &local, start_routine, arg);
+        pthread_attr_destroy(&local);
+        return rc;
+    }
+    size_t sz = 0;
+    if (pthread_attr_getstacksize(attr, &sz) == 0 && sz < min_stack) {
+        pthread_attr_t copy = *attr;
+        pthread_attr_setstacksize(&copy, min_stack);
+        return pthread_create(thread, &copy, start_routine, arg);
+    }
+    return pthread_create(thread, attr, start_routine, arg);
+}
+
 void *tl_runtime_lookup(const char *sym) {
     static const struct { const char *name; void *fn; } table[] = {
         {"_dlopen", (void *)rt_dlopen},
+        {"_pthread_create", (void *)rt_pthread_create},
         {"_mmap", (void *)rt_mmap},
         {"_mprotect", (void *)rt_mprotect},
         {"_munmap", (void *)rt_munmap},
