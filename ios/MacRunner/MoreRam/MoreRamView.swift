@@ -55,7 +55,10 @@ struct MoreRamView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.text("Close")) { dismiss() }
+                    Button(L10n.text("Close")) {
+                        coordinator.showSheet = false
+                        dismiss()
+                    }
                 }
                 if coordinator.isSignedIn {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -76,17 +79,40 @@ struct MoreRamView: View {
                     coordinator.errorMessage = error.localizedDescription
                 }
             }
-            .alert(L10n.text("Enter Apple 2FA Code"), isPresented: $coordinator.needsTwoFactor) {
-                TextField(L10n.text("6-Digit Code"), text: $coordinator.twoFactorCode)
-                    .keyboardType(.numberPad)
-                Button(L10n.text("Submit")) { coordinator.submitTwoFactorCode() }
-                    .disabled(coordinator.twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button(L10n.text("Cancel"), role: .cancel) { coordinator.cancelTwoFactor() }
-            } message: {
-                Text(L10n.text("Enter the 6-digit verification code sent to your trusted Apple devices."))
-            }
-            .onChange(of: coordinator.needsTwoFactor) {
-                coordinator.handleTwoFactorDismissedIfNeeded()
+            .overlay {
+                if coordinator.needsTwoFactor {
+                    ZStack {
+                        Color.black.opacity(0.45)
+                            .ignoresSafeArea()
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text(L10n.text("Enter Apple 2FA Code"))
+                                .font(.headline)
+                            Text(L10n.text("Enter the 6-digit verification code sent to your trusted Apple devices."))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            TextField(L10n.text("6-Digit Code"), text: $coordinator.twoFactorCode)
+                                .textFieldStyle(.roundedBorder)
+                                .keyboardType(.numberPad)
+                            HStack(spacing: 12) {
+                                Spacer()
+                                Button(L10n.text("Cancel"), role: .cancel) {
+                                    coordinator.cancelTwoFactor()
+                                }
+                                .buttonStyle(.bordered)
+                                Button(L10n.text("Submit")) {
+                                    coordinator.submitTwoFactorCode()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(coordinator.twoFactorCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(20)
+                        .frame(maxWidth: 360)
+                        .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .shadow(color: .black.opacity(0.25), radius: 20, y: 8)
+                        .padding(24)
+                    }
+                }
             }
             .onChange(of: coordinator.requiresManualAppIDSelection, initial: true) {
                 if coordinator.requiresManualAppIDSelection {
@@ -126,6 +152,7 @@ struct MoreRamView: View {
             if !Entitlements.increasedMemory && coordinator.dismissedHomePromptBuild != coordinator.currentBuildTag {
                 Button(L10n.text("Dismiss Home Screen Reminder")) {
                     coordinator.dismissHomePromptForThisBuild()
+                    coordinator.showSheet = false
                     dismiss()
                 }
                 .foregroundStyle(.secondary)
