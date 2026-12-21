@@ -2196,9 +2196,16 @@ static void *steam_override(const char *sym) {
 }
 
 static void *cf_override(const char *sym);
+static void *cf_safety_override(const char *sym);
 
 static uint64_t host_symbol(void *handle, const char *install_name, const char *sym, int *found) {
     *found = 0;
+    /* Missing APIs answer NULL; guests then hand that to CoreFoundation. These wrappers keep such calls from
+       trapping inside CFRelease(NULL), CFDictionaryGetValue(NULL, ...) and the like, logging the NULL once. */
+    if (sym) {
+        void *s = cf_safety_override(sym);
+        if (s) { *found = 1; return (uint64_t)s; }
+    }
     if (install_name && strstr(install_name, "/CoreFoundation.framework/")) {
         void *s = cf_override(sym);
         if (s) { *found = 1; return (uint64_t)s; }
@@ -5043,6 +5050,86 @@ static CFBundleRef rt_CFBundleGetMainBundle(void) {
 }
 
 /* CoreFoundation's functions answered here (imports from CoreFoundation). */
+/* ---- NULL-tolerant CoreFoundation calls for the guest ---- */
+/* A missing symbol (soft missing) returns 0, and apps pass that straight into CoreFoundation, where NULL is not
+   accepted (CFRelease(NULL) traps, as Hades II's SDL display-name lookup did). Wrappers forward real objects
+   unchanged and answer for NULL the way a tolerant API would, saying so once per function. */
+extern void CFRelease(const void *cf);
+extern const void *CFRetain(const void *cf);
+extern int CFEqual(const void *a, const void *b);
+extern unsigned long CFHash(const void *cf);
+extern unsigned long CFGetTypeID(const void *cf);
+extern const void *CFDictionaryGetValue(const void *dict, const void *key);
+extern int CFDictionaryContainsKey(const void *dict, const void *key);
+extern int CFDictionaryGetValueIfPresent(const void *dict, const void *key, const void **value);
+extern long CFArrayGetCount(const void *array);
+extern const void *CFArrayGetValueAtIndex(const void *array, long idx);
+extern long CFSetGetCount(const void *set);
+extern int CFSetContainsValue(const void *set, const void *value);
+extern long CFStringGetLength(const void *str);
+extern int CFStringGetCString(const void *str, char *buffer, long bufferSize, unsigned int encoding);
+extern const char *CFStringGetCStringPtr(const void *str, unsigned int encoding);
+
+static void cf_null_said(const char *what) { tl_log("cf: ignored %s(NULL) from a guest call", what); }
+
+static void tl_cf_release(const void *cf) {
+    if (!cf) { static int said; if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) cf_null_said("CFRelease"); return; }
+    CFRelease(cf);
+}
+static const void *tl_cf_retain(const void *cf) { return cf ? CFRetain(cf) : NULL; }
+static int tl_cf_equal(const void *a, const void *b) {
+    if (a == b) return 1;
+    return a && b ? CFEqual(a, b) != 0 : 0;
+}
+static unsigned long tl_cf_hash(const void *cf) { return cf ? CFHash(cf) : 0; }
+static unsigned long tl_cf_get_type_id(const void *cf) { return cf ? CFGetTypeID(cf) : 0; }
+static const void *tl_cf_dictionary_get_value(const void *dict, const void *key) {
+    return dict && key ? CFDictionaryGetValue(dict, key) : NULL;
+}
+static int tl_cf_dictionary_contains_key(const void *dict, const void *key) {
+    return dict && key ? CFDictionaryContainsKey(dict, key) != 0 : 0;
+}
+static int tl_cf_dictionary_get_value_if_present(const void *dict, const void *key, const void **value) {
+    if (value) *value = NULL;
+    return dict && key && value ? CFDictionaryGetValueIfPresent(dict, key, value) != 0 : 0;
+}
+static long tl_cf_array_get_count(const void *array) { return array ? CFArrayGetCount(array) : 0; }
+static const void *tl_cf_array_get_value_at_index(const void *array, long idx) {
+    return array && idx >= 0 ? CFArrayGetValueAtIndex(array, idx) : NULL;
+}
+static long tl_cf_set_get_count(const void *set) { return set ? CFSetGetCount(set) : 0; }
+static int tl_cf_set_contains_value(const void *set, const void *value) {
+    return set && value ? CFSetContainsValue(set, value) != 0 : 0;
+}
+static long tl_cf_string_get_length(const void *str) { return str ? CFStringGetLength(str) : 0; }
+static int tl_cf_string_get_cstring(const void *str, char *buffer, long bufferSize, unsigned int encoding) {
+    if (!str) { if (buffer && bufferSize > 0) buffer[0] = '\0'; return 0; }
+    return CFStringGetCString(str, buffer, bufferSize, encoding) != 0;
+}
+static const char *tl_cf_string_get_cstring_ptr(const void *str, unsigned int encoding) {
+    return str ? CFStringGetCStringPtr(str, encoding) : NULL;
+}
+
+static void *cf_safety_override(const char *sym) {
+    static const struct { const char *name; void *fn; } map[] = {
+        {"_CFRelease", (void *)tl_cf_release}, {"_CFRetain", (void *)tl_cf_retain},
+        {"_CFEqual", (void *)tl_cf_equal}, {"_CFHash", (void *)tl_cf_hash},
+        {"_CFGetTypeID", (void *)tl_cf_get_type_id},
+        {"_CFDictionaryGetValue", (void *)tl_cf_dictionary_get_value},
+        {"_CFDictionaryContainsKey", (void *)tl_cf_dictionary_contains_key},
+        {"_CFDictionaryGetValueIfPresent", (void *)tl_cf_dictionary_get_value_if_present},
+        {"_CFArrayGetCount", (void *)tl_cf_array_get_count},
+        {"_CFArrayGetValueAtIndex", (void *)tl_cf_array_get_value_at_index},
+        {"_CFSetGetCount", (void *)tl_cf_set_get_count}, {"_CFSetContainsValue", (void *)tl_cf_set_contains_value},
+        {"_CFStringGetLength", (void *)tl_cf_string_get_length},
+        {"_CFStringGetCString", (void *)tl_cf_string_get_cstring},
+        {"_CFStringGetCStringPtr", (void *)tl_cf_string_get_cstring_ptr},
+    };
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++)
+        if (!strcmp(sym, map[i].name)) return map[i].fn;
+    return NULL;
+}
+
 static void *cf_override(const char *sym) {
     if (!strcmp(sym, "_CFBundleGetMainBundle")) return (void *)rt_CFBundleGetMainBundle;
     if (!strcmp(sym, "_CFBundleGetBundleWithIdentifier")) return (void *)rt_CFBundleGetBundleWithIdentifier;

@@ -1577,6 +1577,486 @@ static void compat_append_missing(char *buf, size_t sz, const char *install_name
     strlcat(buf, label, sz);
 }
 
+
+/* ---- preflight API coverage: external imports with no iOS library or shim behind them ---- */
+/* The loader answers a missing import with a stub (0), and apps die later when they hand that 0 to a system API.
+   Before launching, walk every arm64 Mach-O in the app (chained fixups, dyld bind opcodes, or the symbol table)
+   and check each non-weak external import against the same sources the loader will use: the runtime overrides,
+   Henge's shim table, the ObjC runtime (classes), and the iOS frameworks named in the load commands. */
+
+#include <mach-o/fixup-chains.h>
+#include <mach-o/nlist.h>
+
+void *hk_lookup(const char *install_name, const char *symbol); /* HKLookup.m */
+extern void *objc_getClass(const char *name);
+
+typedef struct {
+    char **raw; /* "Framework|_symbol", deduplicated when reported */
+    int nraw, craw;
+    int imported;
+} CompatGaps;
+
+typedef struct {
+    const char *name; /* into the load-command buffer */
+    int weak, bundled, shimmed;
+    void *handle;
+} CompatDep;
+
+static void compat_gap_push(CompatGaps *g, const char *label, const char *sym) {
+    if (!g || !sym || g->nraw >= 60000) return;
+    if (g->nraw == g->craw) {
+        int nc = g->craw ? g->craw * 2 : 64;
+        char **n = realloc(g->raw, (size_t)nc * sizeof *n);
+        if (!n) return;
+        g->raw = n;
+        g->craw = nc;
+    }
+    size_t len = strlen(label) + 1 + strlen(sym) + 1;
+    char *s = malloc(len);
+    if (!s) return;
+    snprintf(s, len, "%s|%s", label, sym);
+    g->raw[g->nraw++] = s;
+}
+
+static void compat_gap_label(const char *lib, char *out, size_t sz) {
+    if (!lib || !*lib) { snprintf(out, sz, "global"); return; }
+    const char *fw = NULL;
+    for (const char *p = lib; (p = strstr(p, ".framework/")) != NULL; p++) fw = p;
+    if (fw) {
+        const char *start = fw;
+        while (start > lib && start[-1] != '/') start--;
+        size_t n = (size_t)(fw - start);
+        if (n >= sz) n = sz - 1;
+        memcpy(out, start, n);
+        out[n] = '\0';
+        return;
+    }
+    const char *base = strrchr(lib, '/');
+    base = base ? base + 1 : lib;
+    snprintf(out, sz, "%s", base);
+    char *dot = strchr(out, '.');
+    if (dot && dot != out) *dot = '\0';
+}
+
+static int compat_import_available(const CompatDep *deps, int ndeps, int ordinal, const char *sym) {
+    const CompatDep *dep = ordinal >= 1 && ordinal <= ndeps ? &deps[ordinal - 1] : NULL;
+    const char *lib = dep ? dep->name : NULL;
+    if (tl_runtime_lookup(sym)) return 1;
+    if (hk_lookup(lib, sym)) return 1;
+    if (sym[0] != '_') return 1;
+    const char *name = sym + 1;
+    if (!strncmp(name, "OBJC_CLASS_$_", 13)) {
+        if (objc_getClass(name + 13)) return 1;
+    } else if (!strncmp(name, "OBJC_METACLASS_$_", 17)) {
+        if (objc_getClass(name + 17)) return 1;
+    }
+    if (dlsym(RTLD_DEFAULT, name)) return 1;
+    if (dep && dep->handle && dlsym(dep->handle, name)) return 1;
+    return 0;
+}
+
+static void compat_check_import(CompatGaps *g, const CompatDep *deps, int ndeps, int ordinal,
+                                const char *sym, int weak) {
+    if (weak || ordinal == 0 || !sym || !*sym) return;
+    const CompatDep *dep = ordinal >= 1 && ordinal <= ndeps ? &deps[ordinal - 1] : NULL;
+    if (dep && (dep->bundled || dep->weak)) return;
+    if (ordinal == -1) return; /* the main executable's own exports */
+    if (dep && !dep->shimmed && !dep->handle) return; /* wholly absent library: already in missing_list */
+    g->imported++;
+    if (compat_import_available(deps, ndeps, ordinal, sym)) return;
+    char label[48];
+    compat_gap_label(dep ? dep->name : NULL, label, sizeof label);
+    compat_gap_push(g, label, sym);
+}
+
+static uint64_t compat_uleb(const uint8_t **pp, const uint8_t *end) {
+    uint64_t r = 0;
+    int shift = 0;
+    while (*pp < end && shift < 64) {
+        uint8_t b = *(*pp)++;
+        r |= (uint64_t)(b & 0x7f) << shift;
+        if (!(b & 0x80)) break;
+        shift += 7;
+    }
+    return r;
+}
+
+static int64_t compat_sleb(const uint8_t **pp, const uint8_t *end) {
+    int64_t r = 0;
+    int shift = 0;
+    uint8_t b = 0;
+    while (*pp < end && shift < 64) {
+        b = *(*pp)++;
+        r |= (int64_t)(b & 0x7f) << shift;
+        shift += 7;
+        if (!(b & 0x80)) break;
+    }
+    if (shift < 64 && (b & 0x40)) r |= -(int64_t)1 << shift;
+    return r;
+}
+
+static void compat_scan_bind_stream(const uint8_t *p, const uint8_t *end, CompatGaps *g,
+                                    const CompatDep *deps, int ndeps) {
+    int ordinal = 0, weak = 0;
+    const char *sym = NULL;
+    while (p < end) {
+        uint8_t b = *p++;
+        uint8_t op = b & BIND_OPCODE_MASK, imm = b & BIND_IMMEDIATE_MASK;
+        switch (op) {
+        case BIND_OPCODE_DONE: break;
+        case BIND_OPCODE_SET_DYLIB_ORDINAL_IMM: ordinal = imm; break;
+        case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB: ordinal = (int)compat_uleb(&p, end); break;
+        case BIND_OPCODE_SET_DYLIB_SPECIAL_IMM: ordinal = imm ? (int)(int8_t)(0xF0 | imm) : 0; break;
+        case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM: {
+            weak = (imm & BIND_SYMBOL_FLAGS_WEAK_IMPORT) != 0;
+            sym = (const char *)p;
+            const uint8_t *z = memchr(p, 0, (size_t)(end - p));
+            if (!z) return;
+            p = z + 1;
+            break;
+        }
+        case BIND_OPCODE_SET_TYPE_IMM: break;
+        case BIND_OPCODE_SET_ADDEND_SLEB: (void)compat_sleb(&p, end); break;
+        case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB: (void)compat_uleb(&p, end); break;
+        case BIND_OPCODE_ADD_ADDR_ULEB: (void)compat_uleb(&p, end); break;
+        case BIND_OPCODE_DO_BIND:
+            if (sym) compat_check_import(g, deps, ndeps, ordinal, sym, weak);
+            break;
+        case BIND_OPCODE_DO_BIND_ADDEND_ULEB:
+            (void)compat_uleb(&p, end);
+            if (sym) compat_check_import(g, deps, ndeps, ordinal, sym, weak);
+            break;
+        case BIND_OPCODE_DO_BIND_ADDEND_SLEW:
+            (void)compat_sleb(&p, end);
+            if (sym) compat_check_import(g, deps, ndeps, ordinal, sym, weak);
+            break;
+        case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
+            (void)compat_uleb(&p, end);
+            (void)compat_uleb(&p, end);
+            if (sym) compat_check_import(g, deps, ndeps, ordinal, sym, weak);
+            break;
+        case BIND_OPCODE_THREADED:
+            if (imm == BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB)
+                (void)compat_uleb(&p, end);
+            break;
+        default: break;
+        }
+    }
+}
+
+static void compat_scan_chained(FILE *fp, uint64_t slice_off, const struct linkedit_data_command *lc,
+                                CompatGaps *g, const CompatDep *deps, int ndeps) {
+    if (lc->datasize < sizeof(struct dyld_chained_fixups_header) || lc->datasize > (256u << 20)) return;
+    uint8_t *data = malloc((size_t)lc->datasize);
+    if (!data) return;
+    if (fseeko(fp, (off_t)(slice_off + lc->dataoff), SEEK_SET) != 0 ||
+        fread(data, 1, (size_t)lc->datasize, fp) != (size_t)lc->datasize) {
+        free(data);
+        return;
+    }
+    const struct dyld_chained_fixups_header *h = (const void *)data;
+    if (h->fixups_version == 0 && h->symbols_format == 0 && h->imports_offset < lc->datasize &&
+        h->symbols_offset < lc->datasize) {
+        const char *syms = (const char *)data + h->symbols_offset;
+        size_t sym_space = (size_t)lc->datasize - h->symbols_offset;
+        uint32_t isz = h->imports_format == DYLD_CHAINED_IMPORT ? 4 :
+                       h->imports_format == DYLD_CHAINED_IMPORT_ADDEND ? 8 :
+                       h->imports_format == DYLD_CHAINED_IMPORT_ADDEND64 ? 16 : 0;
+        if (isz && (uint64_t)h->imports_offset + (uint64_t)isz * h->imports_count <= lc->datasize) {
+            const uint8_t *imp = data + h->imports_offset;
+            for (uint32_t i = 0; i < h->imports_count; i++) {
+                int ordinal, weak = 0;
+                uint32_t name_off;
+                if (h->imports_format == DYLD_CHAINED_IMPORT) {
+                    const struct dyld_chained_import *x = (const void *)(imp + 4 * i);
+                    ordinal = x->lib_ordinal > 0xF0 ? (int8_t)x->lib_ordinal : x->lib_ordinal;
+                    weak = x->weak_import;
+                    name_off = x->name_offset;
+                } else if (h->imports_format == DYLD_CHAINED_IMPORT_ADDEND) {
+                    const struct dyld_chained_import_addend *x = (const void *)(imp + 8 * i);
+                    ordinal = x->lib_ordinal > 0xF0 ? (int8_t)x->lib_ordinal : x->lib_ordinal;
+                    weak = x->weak_import;
+                    name_off = x->name_offset;
+                } else {
+                    const struct dyld_chained_import_addend64 *x = (const void *)(imp + 16 * i);
+                    ordinal = x->lib_ordinal > 0xFFF0 ? (int16_t)x->lib_ordinal : x->lib_ordinal;
+                    weak = x->weak_import;
+                    name_off = x->name_offset;
+                }
+                if (name_off >= sym_space) continue;
+                const char *sym = syms + name_off;
+                size_t slen = 0;
+                while (name_off + slen < sym_space && sym[slen]) slen++;
+                if (slen == 0 || name_off + slen == sym_space) continue;
+                compat_check_import(g, deps, ndeps, ordinal, sym, weak);
+            }
+        }
+    }
+    free(data);
+}
+
+static void compat_scan_symtab(FILE *fp, uint64_t slice_off, const struct symtab_command *st,
+                               CompatGaps *g, const CompatDep *deps, int ndeps) {
+    if (!st->nsyms || st->nsyms > 2000000 || st->strsize > (64u << 20)) return;
+    size_t nbytes = (size_t)st->nsyms * sizeof(struct nlist_64);
+    uint8_t *tab = malloc(nbytes), *strs = malloc(st->strsize ? st->strsize : 1);
+    if (!tab || !strs) { free(tab); free(strs); return; }
+    if (fseeko(fp, (off_t)(slice_off + st->symoff), SEEK_SET) == 0 &&
+        fread(tab, 1, nbytes, fp) == nbytes &&
+        fseeko(fp, (off_t)(slice_off + st->stroff), SEEK_SET) == 0 &&
+        fread(strs, 1, st->strsize, fp) == st->strsize) {
+        const struct nlist_64 *nl = (const void *)tab;
+        for (uint32_t i = 0; i < st->nsyms; i++) {
+            if ((nl[i].n_type & N_TYPE) != N_UNDF || nl[i].n_value != 0) continue;
+            if (nl[i].n_un.n_strx == 0 || nl[i].n_un.n_strx >= st->strsize) continue;
+            const char *sym = (const char *)strs + nl[i].n_un.n_strx;
+            if (!memchr(sym, 0, st->strsize - nl[i].n_un.n_strx)) continue;
+            int ord = (int)((nl[i].n_desc >> 8) & 0xff);
+            if (ord == 0xFE) ord = -2; else if (ord == 0xFF) ord = -1;
+            int weak = (nl[i].n_desc & N_WEAK_REF) != 0;
+            compat_check_import(g, deps, ndeps, ord, sym, weak);
+        }
+    }
+    free(tab);
+    free(strs);
+}
+
+static void compat_scan_file(const char *path, CompatGaps *g) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return;
+    uint8_t head[4096];
+    size_t got = fread(head, 1, sizeof head, fp);
+    if (got < sizeof(struct mach_header_64)) { fclose(fp); return; }
+    uint32_t magic = *(const uint32_t *)head;
+    uint64_t slice_off = 0;
+    if (magic == FAT_CIGAM || magic == FAT_MAGIC) {
+        int swap = magic == FAT_CIGAM;
+        const struct fat_header *fh = (const void *)head;
+        uint32_t n = swap ? OSSwapInt32(fh->nfat_arch) : fh->nfat_arch;
+        if (n > 32) n = 32;
+        const struct fat_arch *fa = (const void *)(fh + 1);
+        uint64_t arm64e_off = 0;
+        int found = 0;
+        for (uint32_t i = 0; i < n && (const uint8_t *)(fa + i + 1) <= head + got; i++) {
+            uint32_t cpu = swap ? OSSwapInt32(fa[i].cputype) : fa[i].cputype;
+            uint32_t sub = swap ? OSSwapInt32(fa[i].cpusubtype) : fa[i].cpusubtype;
+            uint32_t off = swap ? OSSwapInt32(fa[i].offset) : fa[i].offset;
+            if (cpu != CPU_TYPE_ARM64) continue;
+            if ((sub & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) { if (!arm64e_off) arm64e_off = off; }
+            else { slice_off = off; found = 1; break; }
+        }
+        if (!found) {
+            if (!arm64e_off) { fclose(fp); return; }
+            slice_off = arm64e_off;
+        }
+    } else if (magic == MH_MAGIC_64) {
+        const struct mach_header_64 *mh = (const void *)head;
+        if (mh->cputype != CPU_TYPE_ARM64) { fclose(fp); return; }
+    } else {
+        fclose(fp);
+        return;
+    }
+    struct mach_header_64 mh;
+    if (fseeko(fp, (off_t)slice_off, SEEK_SET) != 0 || fread(&mh, 1, sizeof mh, fp) != sizeof mh ||
+        mh.magic != MH_MAGIC_64 || mh.sizeofcmds == 0 || mh.sizeofcmds > (32u << 20)) {
+        fclose(fp);
+        return;
+    }
+    uint8_t *cmds = malloc(mh.sizeofcmds);
+    if (!cmds) { fclose(fp); return; }
+    if (fread(cmds, 1, mh.sizeofcmds, fp) != mh.sizeofcmds) { free(cmds); fclose(fp); return; }
+
+    CompatDep deps[256];
+    int ndeps = 0;
+    const struct linkedit_data_command *chained = NULL;
+    const struct dyld_info_command *dyld = NULL;
+    const struct symtab_command *symtab = NULL;
+    const uint8_t *p = cmds, *end = cmds + mh.sizeofcmds;
+    for (uint32_t i = 0; i < mh.ncmds && p + sizeof(struct load_command) <= end; i++) {
+        const struct load_command *lc = (const void *)p;
+        if (lc->cmdsize < sizeof(struct load_command) || p + lc->cmdsize > end) break;
+        switch (lc->cmd) {
+        case LC_LOAD_DYLIB: case LC_LOAD_WEAK_DYLIB: case LC_REEXPORT_DYLIB: case LC_LOAD_UPWARD_DYLIB:
+        case LC_LAZY_LOAD_DYLIB:
+            if (ndeps < 256) {
+                const struct dylib_command *d = (const void *)lc;
+                if (d->dylib.name.offset < lc->cmdsize) {
+                    CompatDep *dep = &deps[ndeps++];
+                    memset(dep, 0, sizeof *dep);
+                    dep->name = (const char *)lc + d->dylib.name.offset;
+                    dep->weak = lc->cmd == LC_LOAD_WEAK_DYLIB;
+                }
+            }
+            break;
+        case LC_DYLD_CHAINED_FIXUPS: chained = (const void *)lc; break;
+        case LC_DYLD_INFO: case LC_DYLD_INFO_ONLY: dyld = (const void *)lc; break;
+        case LC_SYMTAB: symtab = (const void *)lc; break;
+        default: break;
+        }
+        p += lc->cmdsize;
+    }
+    for (int i = 0; i < ndeps; i++) {
+        CompatDep *dep = &deps[i];
+        if (dep->name[0] == '@') { dep->bundled = 1; continue; }
+        dep->shimmed = compat_is_shimmed_lib(dep->name);
+        if (!dep->shimmed) {
+            char mapped[PATH_MAX];
+            const char *ios_path = tl_ios_map_install_name(dep->name, mapped, sizeof mapped);
+            if (ios_path && ios_path[0] == '/') dep->handle = dlopen(ios_path, RTLD_LAZY);
+        }
+    }
+    if (chained) {
+        compat_scan_chained(fp, slice_off, chained, g, deps, ndeps);
+    } else if (dyld && (dyld->bind_size || dyld->lazy_bind_size)) {
+        struct { uint32_t off, size; } streams[2] = {
+            { dyld->bind_off, dyld->bind_size }, { dyld->lazy_bind_off, dyld->lazy_bind_size }
+        };
+        for (int k = 0; k < 2; k++) {
+            if (!streams[k].size || streams[k].size > (64u << 20)) continue;
+            uint8_t *buf = malloc(streams[k].size);
+            if (!buf) continue;
+            if (fseeko(fp, (off_t)(slice_off + streams[k].off), SEEK_SET) == 0 &&
+                fread(buf, 1, streams[k].size, fp) == streams[k].size)
+                compat_scan_bind_stream(buf, buf + streams[k].size, g, deps, ndeps);
+            free(buf);
+        }
+    } else if (symtab) {
+        compat_scan_symtab(fp, slice_off, symtab, g, deps, ndeps);
+    }
+    free(cmds);
+    fclose(fp);
+}
+
+static void compat_scan_dir(const char *dir, const char *exe_real, CompatGaps *g, int depth, int *files) {
+    if (depth > 12 || *files >= 400) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL && *files < 400) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char path[PATH_MAX];
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path) continue;
+        struct stat st;
+        if (lstat(path, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) { compat_scan_dir(path, exe_real, g, depth + 1, files); continue; }
+        if (!S_ISREG(st.st_mode)) continue;
+        char real[PATH_MAX];
+        if (exe_real && realpath(path, real) && !strcmp(real, exe_real)) continue;
+        uint32_t m = 0;
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        size_t n = fread(&m, 1, sizeof m, f);
+        fclose(f);
+        if (n < sizeof m) continue;
+        if (m != MH_MAGIC_64 && m != FAT_CIGAM && m != FAT_MAGIC) continue;
+        (*files)++;
+        compat_scan_file(path, g);
+    }
+    closedir(d);
+}
+
+static void compat_scan_bundle(const char *path, const char *exe, CompatGaps *g) {
+    char exe_real[PATH_MAX];
+    const char *real = realpath(exe, exe_real) ? exe_real : NULL;
+    compat_scan_file(exe, g);
+    struct stat st;
+    if (path && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        int files = 0;
+        compat_scan_dir(path, real, g, 0, &files);
+    }
+}
+
+static int compat_cmp_gapstr(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void compat_report_gaps(CompatGaps *g, HengeTlCompatReport *out) {
+    out->imported_symbols = g->imported;
+    out->missing_symbols = 0;
+    out->gap_summary[0] = '\0';
+    out->gap_list[0] = '\0';
+    if (!g->nraw) {
+        if (g->imported > 0)
+            snprintf(out->gap_summary, sizeof out->gap_summary, "All %d checked imports resolved", g->imported);
+        return;
+    }
+    qsort(g->raw, (size_t)g->nraw, sizeof *g->raw, compat_cmp_gapstr);
+    int unique = 0;
+    const char *last = NULL;
+    for (int i = 0; i < g->nraw; i++) {
+        if (last && !strcmp(g->raw[i], last)) { free(g->raw[i]); continue; }
+        last = g->raw[i];
+        g->raw[unique++] = g->raw[i];
+    }
+    g->nraw = unique;
+    out->missing_symbols = unique;
+
+    typedef struct { char name[48]; int count; } GapGroup;
+    GapGroup groups[32];
+    int ng = 0;
+    for (int i = 0; i < unique; i++) {
+        const char *bar = strchr(g->raw[i], '|');
+        if (!bar) continue;
+        size_t len = (size_t)(bar - g->raw[i]);
+        if (len >= sizeof groups[0].name) len = sizeof groups[0].name - 1;
+        char name[48];
+        memcpy(name, g->raw[i], len);
+        name[len] = '\0';
+        int gi = 0;
+        while (gi < ng && strcmp(groups[gi].name, name)) gi++;
+        if (gi == ng && ng < 32) {
+            snprintf(groups[ng].name, sizeof groups[ng].name, "%s", name);
+            groups[ng].count = 0;
+            ng++;
+        }
+        if (gi < ng) groups[gi].count++;
+    }
+    for (int i = 0; i < ng; i++)
+        for (int j = i + 1; j < ng; j++)
+            if (groups[j].count > groups[i].count) { GapGroup t = groups[i]; groups[i] = groups[j]; groups[j] = t; }
+
+    size_t used = 0;
+    for (int i = 0; i < ng && i < 6; i++) {
+        int n = snprintf(out->gap_summary + used, sizeof out->gap_summary - used, "%s%s %d",
+                         used ? ", " : "", groups[i].name, groups[i].count);
+        if (n < 0 || (size_t)n >= sizeof out->gap_summary - used) break;
+        used += (size_t)n;
+    }
+    if (ng > 6) {
+        int n = snprintf(out->gap_summary + used, sizeof out->gap_summary - used, ", +%d more", ng - 6);
+        if (n > 0 && (size_t)n < sizeof out->gap_summary - used) used += (size_t)n;
+    }
+
+    size_t lused = 0;
+    int shown = 0;
+    for (int gi = 0; gi < ng && gi < 12 && shown < 24; gi++) {
+        int in_group = 0;
+        for (int i = 0; i < unique && shown < 24 && in_group < 6; i++) {
+            const char *bar = strchr(g->raw[i], '|');
+            if (!bar) continue;
+            size_t len = (size_t)(bar - g->raw[i]);
+            if (strlen(groups[gi].name) != len || strncmp(g->raw[i], groups[gi].name, len)) continue;
+            int n = snprintf(out->gap_list + lused, sizeof out->gap_list - lused, "%s%s (%s)",
+                             lused ? ", " : "", bar + 1, groups[gi].name);
+            if (n < 0 || (size_t)n >= sizeof out->gap_list - lused) break;
+            lused += (size_t)n;
+            shown++;
+            in_group++;
+        }
+    }
+    if (shown < unique) {
+        int n = snprintf(out->gap_list + lused, sizeof out->gap_list - lused, "%s+%d more",
+                         lused ? ", " : "", unique - shown);
+        (void)n;
+    }
+
+    for (int i = 0; i < unique; i++) free(g->raw[i]);
+    free(g->raw);
+    g->raw = NULL;
+    g->nraw = g->craw = 0;
+}
+
 int henge_tl_inspect_compat(const char *path, HengeTlCompatReport *out, char *err, size_t errlen) {
     if (!path || !out) return -1;
     memset(out, 0, sizeof *out);
@@ -1688,6 +2168,12 @@ int henge_tl_inspect_compat(const char *path, HengeTlCompatReport *out, char *er
         p += lc->cmdsize;
     }
     free(cmds);
+
+    /* Preflight API coverage: imports across the app's arm64 Mach-Os with no iOS library or shim behind them. */
+    CompatGaps gaps;
+    memset(&gaps, 0, sizeof gaps);
+    compat_scan_bundle(path, exe, &gaps);
+    compat_report_gaps(&gaps, out);
 
     if (out->missing_dylibs == 0 && !out->uses_appkit) {
         out->score = 3;

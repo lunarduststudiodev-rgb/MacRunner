@@ -84,6 +84,10 @@ struct MacAppCompat {
     let usesSwift: Bool
     let missingList: String
     let summary: String
+    let importedSymbols: Int32
+    let missingSymbols: Int32
+    let gapSummary: String
+    let gapList: String
 
     var badgeTitle: String {
         switch score {
@@ -127,6 +131,13 @@ struct MacAppCompat {
         if !missingList.isEmpty {
             lines.append("Missing macOS libraries: \(missingList)")
         }
+        if missingSymbols > 0 {
+            lines.append("API gaps: \(missingSymbols) of \(importedSymbols) checked imports unresolved")
+            if !gapSummary.isEmpty { lines.append("By framework: \(gapSummary)") }
+            if !gapList.isEmpty { lines.append("Missing imports: \(gapList)") }
+        } else if importedSymbols > 0 {
+            lines.append("API coverage: all \(importedSymbols) checked imports resolved")
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -136,6 +147,8 @@ struct MacAppCompat {
         guard henge_tl_inspect_compat(url.path, &rep, &err, err.count) == 0 else { return nil }
         let missing = withUnsafeBytes(of: rep.missing_list) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
         let summary = withUnsafeBytes(of: rep.summary) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        let gapSummary = withUnsafeBytes(of: rep.gap_summary) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        let gapList = withUnsafeBytes(of: rep.gap_list) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
         return MacAppCompat(
             score: rep.score,
             hasArm64: rep.has_arm64 != 0,
@@ -152,7 +165,11 @@ struct MacAppCompat {
             usesCoreAudio: rep.uses_coreaudio != 0,
             usesSwift: rep.uses_swift != 0,
             missingList: missing,
-            summary: summary
+            summary: summary,
+            importedSymbols: rep.imported_symbols,
+            missingSymbols: rep.missing_symbols,
+            gapSummary: gapSummary,
+            gapList: gapList
         )
     }
 }
@@ -655,6 +672,27 @@ struct MacAppRunView: View {
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(Desk.warn)
                                 .textSelection(.enabled)
+                        }
+                        if c.missingSymbols > 0 {
+                            Text("API gaps: \(c.missingSymbols) of \(c.importedSymbols) imports unresolved")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Desk.warn)
+                            if !c.gapSummary.isEmpty {
+                                Text(c.gapSummary)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Desk.dim)
+                                    .textSelection(.enabled)
+                            }
+                            if !c.gapList.isEmpty {
+                                Text(c.gapList)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(Desk.warn)
+                                    .textSelection(.enabled)
+                            }
+                        } else if c.importedSymbols > 0 {
+                            Text("API coverage: all \(c.importedSymbols) checked imports resolved")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Desk.good)
                         }
                     } else {
                         Text(L10n.text("Inspecting Mach-O imports…"))

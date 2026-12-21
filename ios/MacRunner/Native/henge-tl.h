@@ -31,6 +31,10 @@ typedef struct HengeTlCompatReport {
     int score; /* 0 = incompatible (Intel-only), 1 = experimental, 2 = shimmed, 3 = native ready */
     char missing_list[1024]; /* comma-separated missing macOS-only frameworks/libraries */
     char summary[512];
+    int imported_symbols;  /* external imports checked across the app's arm64 Mach-Os */
+    int missing_symbols;   /* distinct imports with no iOS library or shim behind them */
+    char gap_summary[512]; /* frameworks with unresolved imports, largest first: "IOKit 2, AppKit 1" */
+    char gap_list[2048];   /* sample unresolved imports: "_symbol (Framework), ..." */
 } HengeTlCompatReport;
 int henge_tl_inspect_compat(const char *path, HengeTlCompatReport *out, char *err, size_t errlen);
 
