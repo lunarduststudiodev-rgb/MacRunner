@@ -395,6 +395,21 @@ static HKCGError one_display(uint32_t max, uint32_t *displays, uint32_t *count) 
 HK_FN(HKCGError, CGGetActiveDisplayList, (uint32_t max, uint32_t *displays, uint32_t *count)) { return one_display(max, displays, count); }
 HK_FN(HKCGError, CGGetOnlineDisplayList, (uint32_t max, uint32_t *displays, uint32_t *count)) { return one_display(max, displays, count); }
 HK_FN(CGColorSpaceRef, CGDisplayCopyColorSpace, (uint32_t display)) { return CGColorSpaceCreateWithName(kCGColorSpaceSRGB); }
+/* The display's IOKit service, and the info dictionary SDL builds from it for the display's name. SDL calls
+   CFRelease on the dictionary unconditionally, so a missing IODisplayCreateInfoDictionary (NULL) crashed it. */
+HK_FN(uint32_t, CGDisplayIOServicePort, (uint32_t display)) { return display == kMainDisplay ? 0x1001 : 0; }
+HK_FN(CFDictionaryRef, IODisplayCreateInfoDictionary, (uint32_t service, uint32_t options)) {
+    (void)options;
+    if (service == 0) return NULL;
+    NSDictionary *names = @{@"en" : @"iDream Display"};
+    NSDictionary *info = @{
+        @"DisplayProductName" : names,
+        @"DisplayVendorID" : @(0x610),
+        @"DisplayProductID" : @(1),
+        @"DisplaySerialNumber" : @(1),
+    };
+    return CFBridgingRetain(info);
+}
 /* A display mode is a dictionary here; its getters answer for the one display whatever mode they are given. */
 static NSDictionary *hk_mode_dict(size_t w, size_t h, size_t pw, size_t ph, int32_t mid) {
     return @{@"Width" : @(w), @"Height" : @(h), @"PixelWidth" : @(pw), @"PixelHeight" : @(ph),
