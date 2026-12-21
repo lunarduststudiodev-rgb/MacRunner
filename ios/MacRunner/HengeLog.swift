@@ -228,10 +228,12 @@ enum HengeLog {
         let fatal: [Int32] = [SIGSEGV, SIGABRT, SIGILL, SIGFPE, SIGSYS]
         for sig in fatal {
             var sa = sigaction()
-            sa.__sigaction_u.__sa_handler = { received in
+            sa.__sigaction_u.__sa_sigaction = { received, info, _ in
                 // Async-signal-safe only: zero heap allocations, no locks.
                 let prefix: StaticString = "\n*** FATAL SIGNAL "
-                let suffix: StaticString = " -- process is dying ***\n--- backtrace ---\n"
+                let mid: StaticString = " (fault=0x"
+                let suffix: StaticString = ") -- process is dying ***\n--- backtrace ---\n"
+                let hex: StaticString = "0123456789abcdef"
                 let dst = HengeLog.crashBuf.assumingMemoryBound(to: UInt8.self)
                 var pos = 0
                 for i in 0..<prefix.utf8CodeUnitCount {
@@ -242,6 +244,14 @@ enum HengeLog {
                     dst[pos] = UInt8(48 + (v / 10) % 10); pos += 1
                 }
                 dst[pos] = UInt8(48 + (v % 10)); pos += 1
+                for i in 0..<mid.utf8CodeUnitCount {
+                    dst[pos] = mid.utf8Start[i]; pos += 1
+                }
+                let addr = UInt64(UInt(bitPattern: info?.pointee.si_addr))
+                for shift in stride(from: 60, through: 0, by: -4) {
+                    let nib = Int((addr >> shift) & 0xF)
+                    dst[pos] = hex.utf8Start[nib]; pos += 1
+                }
                 for i in 0..<suffix.utf8CodeUnitCount {
                     dst[pos] = suffix.utf8Start[i]; pos += 1
                 }
@@ -265,7 +275,7 @@ enum HengeLog {
                 signal(received, SIG_DFL)
                 raise(received)
             }
-            sa.sa_flags = SA_ONSTACK
+            sa.sa_flags = SA_ONSTACK | SA_SIGINFO
             sigemptyset(&sa.sa_mask)
             sigaction(sig, &sa, nil)
         }

@@ -62,6 +62,7 @@ targets:
           - "$(SRCROOT)/deps/lib"
         OTHER_LDFLAGS:
           - "$(inherited)"
+          - "-Wl,-stack_size,0x800000"
           - "-lhengetl"
           - "-lhusk_rppairing"
           - "-lz"
