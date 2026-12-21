@@ -5570,12 +5570,35 @@ static int rt_sigaction(int sig, const struct sigaction *act, struct sigaction *
     return sigaction(sig, act, oact);
 }
 
+/* signal(3) is sigaction(2)'s older face: protect the same handlers when a guest runtime installs one (Blender's
+   crash handler takes SIGSEGV this way; its own backtrace died half-written, Henge's handler logs the frames). */
+static void (*rt_signal(int sig, void (*func)(int)))(int) {
+    int ns = ns_of(__builtin_return_address(0));
+    if (ns > 0 && func) {
+        switch (sig) {
+        case SIGTRAP:
+        case SIGBUS:
+        case SIGSEGV:
+        case SIGABRT:
+        case SIGILL:
+        case SIGFPE:
+        case SIGSYS:
+        case SIGPIPE:
+            return SIG_DFL;
+        default:
+            break;
+        }
+    }
+    return signal(sig, func);
+}
+
 void *tl_runtime_lookup(const char *sym) {
     static const struct { const char *name; void *fn; } table[] = {
         {"_dlopen", (void *)rt_dlopen},
         {"_pthread_create", (void *)rt_pthread_create},
         {"_getrlimit", (void *)rt_getrlimit},
         {"_sigaction", (void *)rt_sigaction},
+        {"_signal", (void *)rt_signal},
         {"_mmap", (void *)rt_mmap},
         {"_mprotect", (void *)rt_mprotect},
         {"_munmap", (void *)rt_munmap},

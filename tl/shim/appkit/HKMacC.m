@@ -19,6 +19,7 @@
 #import <objc/runtime.h>
 static void hk_install_mac_metal_compat(void);
 #endif
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
@@ -912,6 +913,135 @@ static id hk_ms_heapTex(id self, SEL c, MTLTextureDescriptor *d) {
     return ((HKNewDescFn)g_hk_oHeapTex)(self, c, d);
 }
 
+typedef id (*HKNewVoidFn)(id, SEL) NS_RETURNS_RETAINED;
+typedef id (*HKNewBundleFn)(id, SEL, NSBundle *, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewSourceFn)(id, SEL, NSString *, MTLCompileOptions *, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewFileFn)(id, SEL, NSString *, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewURLFn)(id, SEL, NSURL *, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewDataFn)(id, SEL, dispatch_data_t, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewDescErrFn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewFuncNameFn)(id, SEL, NSString *) NS_RETURNS_RETAINED;
+typedef id (*HKNewFuncDescFn)(id, SEL, MTLFunctionDescriptor *, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewPipeErrFn)(id, SEL, MTLRenderPipelineDescriptor *, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewPipeReflFn)(id, SEL, MTLRenderPipelineDescriptor *, NSUInteger, id, NSError **) NS_RETURNS_RETAINED;
+
+static HKNewVoidFn g_hk_oDefaultLib;
+static HKNewBundleFn g_hk_oDefaultLibBundle;
+static HKNewSourceFn g_hk_oLibSource;
+static HKNewFileFn g_hk_oLibFile;
+static HKNewURLFn g_hk_oLibURL;
+static HKNewDataFn g_hk_oLibData;
+static HKNewDescErrFn g_hk_oLibDesc;
+static HKNewFuncNameFn g_hk_oFuncName;
+static HKNewFuncDescFn g_hk_oFuncDesc;
+static HKNewPipeErrFn g_hk_oPipeErr;
+static HKNewPipeReflFn g_hk_oPipeRefl;
+
+static id hk_ms_newFunc(id self, SEL c, NSString *name) NS_RETURNS_RETAINED;
+static id hk_ms_newFunc(id self, SEL c, NSString *name) {
+    id f = g_hk_oFuncName ? g_hk_oFuncName(self, c, name) : nil;
+    if (!f) fprintf(stderr, "[HKMetal] library function NOT FOUND: %s\n", name.UTF8String ?: "?");
+    return f;
+}
+static id hk_ms_newFuncDesc(id self, SEL c, MTLFunctionDescriptor *desc, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_newFuncDesc(id self, SEL c, MTLFunctionDescriptor *desc, NSError **err) {
+    id f = g_hk_oFuncDesc ? g_hk_oFuncDesc(self, c, desc, err) : nil;
+    if (!f) fprintf(stderr, "[HKMetal] library function descriptor NOT FOUND: %s%s%s\n", desc.name.UTF8String ?: "?",
+                        (err && *err) ? " -- " : "", (err && *err) ? ((*err).localizedDescription.UTF8String ?: "") : "");
+    return f;
+}
+
+static void hk_ms_watch_library(id lib) {
+    static Class watched;
+    if (!lib || watched) return;
+    Class L = object_getClass(lib);
+    watched = L;
+    Method m = class_getInstanceMethod(L, NSSelectorFromString(@"newFunctionWithName:"));
+    if (m && !g_hk_oFuncName) {
+        g_hk_oFuncName = (HKNewFuncNameFn)method_getImplementation(m);
+        method_setImplementation(m, (IMP)hk_ms_newFunc);
+        fprintf(stderr, "[HKMetal] watching library class %s\n", class_getName(L));
+    }
+    Method md = class_getInstanceMethod(L, NSSelectorFromString(@"newFunctionWithDescriptor:error:"));
+    if (md && !g_hk_oFuncDesc) {
+        g_hk_oFuncDesc = (HKNewFuncDescFn)method_getImplementation(md);
+        method_setImplementation(md, (IMP)hk_ms_newFuncDesc);
+    }
+}
+
+static void hk_ms_report_library(const char *what, id lib, NSError *err, NSString *detail) {
+    if (lib) {
+        hk_ms_watch_library(lib);
+        fprintf(stderr, "[HKMetal] %s OK%s%s\n", what, detail.length ? " " : "", detail.length ? detail.UTF8String : "");
+    } else {
+        fprintf(stderr, "[HKMetal] %s FAILED%s%s%s%s\n", what, detail.length ? " " : "", detail.length ? detail.UTF8String : "",
+                err ? " -- " : "", err ? (err.localizedDescription.UTF8String ?: "") : "");
+    }
+}
+
+static id hk_ms_defaultLib(id self, SEL c) NS_RETURNS_RETAINED;
+static id hk_ms_defaultLib(id self, SEL c) {
+    id r = g_hk_oDefaultLib ? g_hk_oDefaultLib(self, c) : nil;
+    hk_ms_report_library("newDefaultLibrary", r, nil, nil);
+    return r;
+}
+static id hk_ms_defaultLibBundle(id self, SEL c, NSBundle *b, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_defaultLibBundle(id self, SEL c, NSBundle *b, NSError **err) {
+    id r = g_hk_oDefaultLibBundle ? g_hk_oDefaultLibBundle(self, c, b, err) : nil;
+    hk_ms_report_library("newDefaultLibraryWithBundle", r, r || !err ? nil : *err, b.bundlePath);
+    return r;
+}
+static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError **err) {
+    id r = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, o, err) : nil;
+    hk_ms_report_library("newLibraryWithSource", r, r || !err ? nil : *err,
+                         [NSString stringWithFormat:@"(%lu chars)", (unsigned long)src.length]);
+    return r;
+}
+static id hk_ms_libFile(id self, SEL c, NSString *path, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_libFile(id self, SEL c, NSString *path, NSError **err) {
+    id r = g_hk_oLibFile ? g_hk_oLibFile(self, c, path, err) : nil;
+    hk_ms_report_library("newLibraryWithFile", r, r || !err ? nil : *err, path);
+    return r;
+}
+static id hk_ms_libURL(id self, SEL c, NSURL *url, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_libURL(id self, SEL c, NSURL *url, NSError **err) {
+    id r = g_hk_oLibURL ? g_hk_oLibURL(self, c, url, err) : nil;
+    hk_ms_report_library("newLibraryWithURL", r, r || !err ? nil : *err, url.path ?: url.absoluteString);
+    return r;
+}
+static id hk_ms_libData(id self, SEL c, dispatch_data_t data, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_libData(id self, SEL c, dispatch_data_t data, NSError **err) {
+    id r = g_hk_oLibData ? g_hk_oLibData(self, c, data, err) : nil;
+    hk_ms_report_library("newLibraryWithData", r, r || !err ? nil : *err,
+                         [NSString stringWithFormat:@"(%zu bytes)", data ? dispatch_data_get_size(data) : 0]);
+    return r;
+}
+static id hk_ms_libDesc(id self, SEL c, id d, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_libDesc(id self, SEL c, id d, NSError **err) {
+    id r = g_hk_oLibDesc ? g_hk_oLibDesc(self, c, d, err) : nil;
+    hk_ms_report_library("newLibraryWithDescriptor", r, r || !err ? nil : *err, nil);
+    return r;
+}
+
+static void hk_ms_check_pipe(MTLRenderPipelineDescriptor *d, const char *what) {
+    if (!d) return;
+    id vf = d.vertexFunction, ff = d.fragmentFunction;
+    if (!vf || !ff)
+        fprintf(stderr, "[HKMetal] %s with nil function: label=%s vertex=%s fragment=%s\n", what,
+                d.label.UTF8String ?: "", vf ? "yes" : "NIL", ff ? "yes" : "NIL");
+}
+static id hk_ms_newPipeErr(id self, SEL c, MTLRenderPipelineDescriptor *d, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_newPipeErr(id self, SEL c, MTLRenderPipelineDescriptor *d, NSError **err) {
+    hk_ms_check_pipe(d, "newRenderPipelineStateWithDescriptor:error:");
+    return g_hk_oPipeErr ? g_hk_oPipeErr(self, c, d, err) : nil;
+}
+static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUInteger o, id refl, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUInteger o, id refl, NSError **err) {
+    hk_ms_check_pipe(d, "newRenderPipelineStateWithDescriptor:options:reflection:error:");
+    return g_hk_oPipeRefl ? g_hk_oPipeRefl(self, c, d, o, refl, err) : nil;
+}
+
 static void hk_install_mac_metal_compat(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -979,6 +1109,43 @@ static void hk_install_mac_metal_compat(void) {
                     g_hk_oHeapBuf = method_setImplementation(m, (IMP)hk_ms_heapBuf);
                 if ((m = class_getInstanceMethod(H, @selector(newTextureWithDescriptor:))))
                     g_hk_oHeapTex = method_setImplementation(m, (IMP)hk_ms_heapTex);
+            }
+
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newDefaultLibrary")))) {
+                g_hk_oDefaultLib = (HKNewVoidFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_defaultLib);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newDefaultLibraryWithBundle:error:")))) {
+                g_hk_oDefaultLibBundle = (HKNewBundleFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_defaultLibBundle);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newLibraryWithSource:options:error:")))) {
+                g_hk_oLibSource = (HKNewSourceFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_libSource);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newLibraryWithFile:error:")))) {
+                g_hk_oLibFile = (HKNewFileFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_libFile);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newLibraryWithURL:error:")))) {
+                g_hk_oLibURL = (HKNewURLFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_libURL);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newLibraryWithData:error:")))) {
+                g_hk_oLibData = (HKNewDataFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_libData);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newLibraryWithDescriptor:error:")))) {
+                g_hk_oLibDesc = (HKNewDescErrFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_libDesc);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newRenderPipelineStateWithDescriptor:error:")))) {
+                g_hk_oPipeErr = (HKNewPipeErrFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_newPipeErr);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newRenderPipelineStateWithDescriptor:options:reflection:error:")))) {
+                g_hk_oPipeRefl = (HKNewPipeReflFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_newPipeRefl);
             }
 
             hk_ms_add(D, NSSelectorFromString(@"isDepth24Stencil8PixelFormatSupported"), (IMP)hk_ms_no, "B@:");
