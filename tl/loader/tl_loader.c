@@ -3663,6 +3663,11 @@ static int rt_waitid(idtype_t idtype, id_t id, siginfo_t *info, int options) {
     TlProc *p = idtype == P_PID ? proc_of_pid((pid_t)id) : NULL;
     if (!p) return waitid(idtype, id, info, options);
     pthread_mutex_lock(&g_proc_lock);
+    if (p->done == 2) {
+        pthread_mutex_unlock(&g_proc_lock);
+        errno = ECHILD;
+        return -1;
+    }
     while (!p->done && !(options & WNOHANG)) pthread_cond_wait(&g_proc_cond, &g_proc_lock);
     if (info) memset(info, 0, sizeof *info);
     if (p->done) {
@@ -3678,13 +3683,14 @@ static pid_t rt_waitpid(pid_t pid, int *status, int options) {
     TlProc *only = pid > 0 ? proc_of_pid(pid) : NULL;
     if (pid > 0 && !only) return waitpid(pid, status, options);
     pthread_mutex_lock(&g_proc_lock);
+    int logged_wait = 0;
     for (;;) {
         int children = 0;
         for (int i = 1; i < TL_MAX_NS; i++) {
             TlProc *p = g_procs[i];
-            if (!p || (only && p != only) || (!only && p->parent_ns != ns)) continue;
+            if (!p || p->done == 2 || (only && p != only) || (!only && p->parent_ns != ns)) continue;
             children++;
-            if (p->done && p->done != 2) {
+            if (p->done) {
                 p->done = 2; /* reaped */
                 if (status) *status = W_EXITCODE(p->status, 0);
                 pid_t r = p->pid;
@@ -3701,6 +3707,10 @@ static pid_t rt_waitpid(pid_t pid, int *status, int options) {
         if (options & WNOHANG) {
             pthread_mutex_unlock(&g_proc_lock);
             return 0;
+        }
+        if (!logged_wait) {
+            logged_wait = 1;
+            tl_log("rt_waitpid: waiting for pid=%#x options=%#x (ns=%d, children=%d)", pid, options, ns, children);
         }
         pthread_cond_wait(&g_proc_cond, &g_proc_lock);
     }
