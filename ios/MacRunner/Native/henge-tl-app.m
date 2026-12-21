@@ -39,8 +39,7 @@ static void log_line(const char *line) { fprintf(stderr, "%s\n", line); }
 static void *shim_lookup(const char *install_name, const char *symbol) {
     void *s = hk_lookup(install_name, symbol);
     if (s) return s;
-    char buf[1024];
-    if (install_name && *install_name && !tl_ios_map_install_name(install_name, buf, sizeof buf) && strncmp(symbol, "_OBJC_", 6))
+    if (symbol && symbol[0] == '_' && strncmp(symbol, "_OBJC_", 6))
         return dlsym(RTLD_DEFAULT, symbol + 1);
     return NULL;
 }

@@ -80,6 +80,7 @@ OSStatus hk_sec_item_copy_matching(CFDictionaryRef query, CFTypeRef *result);
 OSStatus hk_sec_item_update(CFDictionaryRef query, CFDictionaryRef attrsToUpdate);
 OSStatus hk_sec_item_delete(CFDictionaryRef query);
 CFDictionaryRef hk_cfnetwork_copy_system_proxy_settings(void);
+void *hk_audio_component_find_next(void *inComponent, const void *inDesc);
 
 void *hk_lookup(const char *install_name, const char *symbol) {
     if (!symbol || symbol[0] != '_') return NULL;
@@ -90,6 +91,7 @@ void *hk_lookup(const char *install_name, const char *symbol) {
     if (!strcmp(symbol, "_SecItemUpdate")) return (void *)hk_sec_item_update;
     if (!strcmp(symbol, "_SecItemDelete")) return (void *)hk_sec_item_delete;
     if (!strcmp(symbol, "_CFNetworkCopySystemProxySettings")) return (void *)hk_cfnetwork_copy_system_proxy_settings;
+    if (!strcmp(symbol, "_AudioComponentFindNext")) return (void *)hk_audio_component_find_next;
     static const struct { const char *name; void *fn; } by_name[] = {
         {"_objc_getClass", (void *)hk_objc_getClass}, {"_objc_lookUpClass", (void *)hk_objc_lookUpClass},
         {"_objc_getRequiredClass", (void *)hk_objc_getRequiredClass}, {"_objc_getMetaClass", (void *)hk_objc_getMetaClass},

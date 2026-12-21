@@ -468,3 +468,21 @@ HK_CA_FN(OSStatus, AudioHardwareGetPropertyInfo, (HKAudioObjectPropertySelector 
     if (outWritable) *outWritable = false;
     return outSize ? hk_ca_AudioObjectGetPropertyDataSize(kHKAudioObjectSystemObject, &addr, 0, NULL, outSize) : kHKAudioHardwareNoError;
 }
+
+/* macOS apps (Blender/audaspace, SDL, DAWs) look up kAudioUnitSubType_DefaultOutput ('def '),
+   kAudioUnitSubType_HALOutput ('ahal'), or kAudioUnitSubType_SystemOutput ('sys '). iOS only
+   provides kAudioUnitSubType_RemoteIO ('rioc'), so map macOS output subtypes to RemoteIO. */
+AudioComponent hk_audio_component_find_next(AudioComponent inComponent, const AudioComponentDescription *inDesc) {
+#if TARGET_OS_IPHONE
+    if (inDesc && inDesc->componentType == kAudioUnitType_Output) {
+        OSType sub = inDesc->componentSubType;
+        if (sub == 'def ' || sub == 'ahal' || sub == 'sys ') {
+            AudioComponentDescription mapped = *inDesc;
+            mapped.componentSubType = kAudioUnitSubType_RemoteIO;
+            return AudioComponentFindNext(inComponent, &mapped);
+        }
+    }
+#endif
+    return AudioComponentFindNext(inComponent, inDesc);
+}
+
