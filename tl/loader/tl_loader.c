@@ -5054,59 +5054,43 @@ static CFBundleRef rt_CFBundleGetMainBundle(void) {
 /* A missing symbol (soft missing) returns 0, and apps pass that straight into CoreFoundation, where NULL is not
    accepted (CFRelease(NULL) traps, as Hades II's SDL display-name lookup did). Wrappers forward real objects
    unchanged and answer for NULL the way a tolerant API would, saying so once per function. */
-extern void CFRelease(const void *cf);
-extern const void *CFRetain(const void *cf);
-extern int CFEqual(const void *a, const void *b);
-extern unsigned long CFHash(const void *cf);
-extern unsigned long CFGetTypeID(const void *cf);
-extern const void *CFDictionaryGetValue(const void *dict, const void *key);
-extern int CFDictionaryContainsKey(const void *dict, const void *key);
-extern int CFDictionaryGetValueIfPresent(const void *dict, const void *key, const void **value);
-extern long CFArrayGetCount(const void *array);
-extern const void *CFArrayGetValueAtIndex(const void *array, long idx);
-extern long CFSetGetCount(const void *set);
-extern int CFSetContainsValue(const void *set, const void *value);
-extern long CFStringGetLength(const void *str);
-extern int CFStringGetCString(const void *str, char *buffer, long bufferSize, unsigned int encoding);
-extern const char *CFStringGetCStringPtr(const void *str, unsigned int encoding);
-
 static void cf_null_said(const char *what) { tl_log("cf: ignored %s(NULL) from a guest call", what); }
 
-static void tl_cf_release(const void *cf) {
+static void tl_cf_release(CFTypeRef cf) {
     if (!cf) { static int said; if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) cf_null_said("CFRelease"); return; }
     CFRelease(cf);
 }
-static const void *tl_cf_retain(const void *cf) { return cf ? CFRetain(cf) : NULL; }
-static int tl_cf_equal(const void *a, const void *b) {
+static CFTypeRef tl_cf_retain(CFTypeRef cf) { return cf ? CFRetain(cf) : NULL; }
+static Boolean tl_cf_equal(CFTypeRef a, CFTypeRef b) {
     if (a == b) return 1;
-    return a && b ? CFEqual(a, b) != 0 : 0;
+    return a && b ? CFEqual(a, b) : 0;
 }
-static unsigned long tl_cf_hash(const void *cf) { return cf ? CFHash(cf) : 0; }
-static unsigned long tl_cf_get_type_id(const void *cf) { return cf ? CFGetTypeID(cf) : 0; }
-static const void *tl_cf_dictionary_get_value(const void *dict, const void *key) {
+static CFHashCode tl_cf_hash(CFTypeRef cf) { return cf ? CFHash(cf) : 0; }
+static CFTypeID tl_cf_get_type_id(CFTypeRef cf) { return cf ? CFGetTypeID(cf) : 0; }
+static CFTypeRef tl_cf_dictionary_get_value(CFDictionaryRef dict, const void *key) {
     return dict && key ? CFDictionaryGetValue(dict, key) : NULL;
 }
-static int tl_cf_dictionary_contains_key(const void *dict, const void *key) {
-    return dict && key ? CFDictionaryContainsKey(dict, key) != 0 : 0;
+static Boolean tl_cf_dictionary_contains_key(CFDictionaryRef dict, const void *key) {
+    return dict && key ? CFDictionaryContainsKey(dict, key) : 0;
 }
-static int tl_cf_dictionary_get_value_if_present(const void *dict, const void *key, const void **value) {
+static Boolean tl_cf_dictionary_get_value_if_present(CFDictionaryRef dict, const void *key, const void **value) {
     if (value) *value = NULL;
-    return dict && key && value ? CFDictionaryGetValueIfPresent(dict, key, value) != 0 : 0;
+    return dict && key && value ? CFDictionaryGetValueIfPresent(dict, key, value) : 0;
 }
-static long tl_cf_array_get_count(const void *array) { return array ? CFArrayGetCount(array) : 0; }
-static const void *tl_cf_array_get_value_at_index(const void *array, long idx) {
+static CFIndex tl_cf_array_get_count(CFArrayRef array) { return array ? CFArrayGetCount(array) : 0; }
+static const void *tl_cf_array_get_value_at_index(CFArrayRef array, CFIndex idx) {
     return array && idx >= 0 ? CFArrayGetValueAtIndex(array, idx) : NULL;
 }
-static long tl_cf_set_get_count(const void *set) { return set ? CFSetGetCount(set) : 0; }
-static int tl_cf_set_contains_value(const void *set, const void *value) {
-    return set && value ? CFSetContainsValue(set, value) != 0 : 0;
+static CFIndex tl_cf_set_get_count(CFSetRef set) { return set ? CFSetGetCount(set) : 0; }
+static Boolean tl_cf_set_contains_value(CFSetRef set, const void *value) {
+    return set && value ? CFSetContainsValue(set, value) : 0;
 }
-static long tl_cf_string_get_length(const void *str) { return str ? CFStringGetLength(str) : 0; }
-static int tl_cf_string_get_cstring(const void *str, char *buffer, long bufferSize, unsigned int encoding) {
+static CFIndex tl_cf_string_get_length(CFStringRef str) { return str ? CFStringGetLength(str) : 0; }
+static Boolean tl_cf_string_get_cstring(CFStringRef str, char *buffer, CFIndex bufferSize, CFStringEncoding encoding) {
     if (!str) { if (buffer && bufferSize > 0) buffer[0] = '\0'; return 0; }
-    return CFStringGetCString(str, buffer, bufferSize, encoding) != 0;
+    return CFStringGetCString(str, buffer, bufferSize, encoding);
 }
-static const char *tl_cf_string_get_cstring_ptr(const void *str, unsigned int encoding) {
+static const char *tl_cf_string_get_cstring_ptr(CFStringRef str, CFStringEncoding encoding) {
     return str ? CFStringGetCStringPtr(str, encoding) : NULL;
 }
 
