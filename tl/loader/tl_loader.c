@@ -4526,6 +4526,13 @@ static void *room_place_prot(size_t len, int prot) {
         size_t core = len + TL_PAGE - ((size_t)4 << 30);
         if (core >= ((size_t)64 << 20) && !(core & (core - 1))) slack = len - core, len = core; /* 4 GB alignment */
     }
+    /* Keep the 16 GB-aligned slot (0x7400000000) free for Oilpan's CagedHeap, which requires 16 GB and cannot
+       step down to 8 GB, whereas V8's sandbox probe (slack > 0) steps down cleanly to 8 GB at 0x7200000000. */
+    if (slack && len >= ((size_t)16 << 30)) {
+        tl_log("a %.1f GB V8 sandbox reservation deferred so Oilpan's 16 GB cage fits (V8 will step down to 8 GB)",
+               (double)len / (1 << 30));
+        return NULL;
+    }
     /* The alignment its size implies (the largest power of two in it, at most 32 GB); 4 GB for V8's padded requests. */
     size_t align = TL_PAGE;
     size_t max_a = (prot == PROT_NONE) ? ((size_t)32 << 30) : ((size_t)256 << 20);
