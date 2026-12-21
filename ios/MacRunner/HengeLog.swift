@@ -218,13 +218,22 @@ enum HengeLog {
     /// guard in henge-ios-jit.c, which needs to step over an unserviced brk rather
     /// than treat it as fatal. Stealing them here would break JIT detection.
     /// SIGPIPE is already set to SIG_IGN in start() and must stay that way.
+    private static let altStackSize = 64 * 1024
+    private static let altStackBuf = UnsafeMutableRawPointer.allocate(byteCount: altStackSize, alignment: 16)
+
     private static func installCrashHandlers() {
+        var ss = stack_t(ss_sp: altStackBuf, ss_size: altStackSize, ss_flags: 0)
+        _ = sigaltstack(&ss, nil)
+
         let fatal: [Int32] = [SIGSEGV, SIGABRT, SIGILL, SIGFPE, SIGSYS]
         for sig in fatal {
-            signal(sig) { received in
+            var sa = sigaction()
+            sa.__sigaction_u.__sa_sigaction = { received, info, _ in
                 // Async-signal-safe only: zero heap allocations, no locks.
                 let prefix: StaticString = "\n*** FATAL SIGNAL "
-                let suffix: StaticString = " -- process is dying ***\n--- backtrace ---\n"
+                let mid: StaticString = " (fault=0x"
+                let suffix: StaticString = ") -- process is dying ***\n--- backtrace ---\n"
+                let hex: StaticString = "0123456789abcdef"
                 let dst = HengeLog.crashBuf.assumingMemoryBound(to: UInt8.self)
                 var pos = 0
                 for i in 0..<prefix.utf8CodeUnitCount {
@@ -235,6 +244,14 @@ enum HengeLog {
                     dst[pos] = UInt8(48 + (v / 10) % 10); pos += 1
                 }
                 dst[pos] = UInt8(48 + (v % 10)); pos += 1
+                for i in 0..<mid.utf8CodeUnitCount {
+                    dst[pos] = mid.utf8Start[i]; pos += 1
+                }
+                let addr = UInt64(UInt(bitPattern: info?.pointee.si_addr))
+                for shift in stride(from: 60, through: 0, by: -4) {
+                    let nib = Int((addr >> shift) & 0xF)
+                    dst[pos] = hex.utf8Start[nib]; pos += 1
+                }
                 for i in 0..<suffix.utf8CodeUnitCount {
                     dst[pos] = suffix.utf8Start[i]; pos += 1
                 }
@@ -245,12 +262,14 @@ enum HengeLog {
                 // ALWAYS preserves the crash and backtrace on the next launch.
                 if HengeLog.pipeWriteFD >= 0 {
                     _ = write(HengeLog.pipeWriteFD, dst, pos)
+                    tl_gap_dump_fd(HengeLog.pipeWriteFD)
                     backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.pipeWriteFD)
                     fsync(HengeLog.pipeWriteFD)
                 }
 
                 if HengeLog.rawLogFD >= 0 {
                     _ = write(HengeLog.rawLogFD, dst, pos)
+                    tl_gap_dump_fd(HengeLog.rawLogFD)
                     backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.rawLogFD)
                     fsync(HengeLog.rawLogFD)
                 }
@@ -258,12 +277,19 @@ enum HengeLog {
                 signal(received, SIG_DFL)
                 raise(received)
             }
+            sa.sa_flags = SA_ONSTACK | SA_SIGINFO
+            sigemptyset(&sa.sa_mask)
+            sigaction(sig, &sa, nil)
         }
         NSSetUncaughtExceptionHandler { ex in
             let line = "[crash] uncaught exception: \(ex.name.rawValue) -- \(ex.reason ?? "")\n\(ex.callStackSymbols.prefix(20).joined(separator: "\n"))\n"
             if HengeLog.pipeWriteFD >= 0 {
+                tl_gap_dump_fd(HengeLog.pipeWriteFD)
                 line.withCString { p in _ = write(HengeLog.pipeWriteFD, p, strlen(p)) }
                 fsync(HengeLog.pipeWriteFD)
+            }
+            if HengeLog.rawLogFD >= 0 {
+                tl_gap_dump_fd(HengeLog.rawLogFD)
             }
             HengeLog.log("crash", "uncaught exception: \(ex.name.rawValue) -- \(ex.reason ?? "")")
             HengeLog.log("crash", ex.callStackSymbols.prefix(20).joined(separator: " | "))

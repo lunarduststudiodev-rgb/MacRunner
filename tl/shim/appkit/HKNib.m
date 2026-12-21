@@ -132,10 +132,16 @@ static NSString *nib_string(Nib *nib, int64_t obj) {
     return [[NSString alloc] initWithBytes:v->bytes length:v->length encoding:NSUTF8StringEncoding];
 }
 
-/* The class name a nib's custom object stands for ("NSApplication" for the file's owner of a main nib). */
+/* The class name a nib's custom object stands for ("NSApplication" for the file's owner of a main nib).
+   Some nibs encode custom delegates directly under their class name rather than wrapping them in NSCustomObject. */
 static NSString *custom_class(Nib *nib, int64_t obj) {
-    if (obj < 0 || ![nib_class(nib, (uint32_t)obj) isEqualToString:@"NSCustomObject"]) return nil;
-    return nib_string(nib, nib_ref(nib, (uint32_t)obj, @"NSClassName"));
+    if (obj < 0) return nil;
+    NSString *cls = nib_class(nib, (uint32_t)obj);
+    if (!cls.length) return nil;
+    if ([cls isEqualToString:@"NSCustomObject"]) {
+        return nib_string(nib, nib_ref(nib, (uint32_t)obj, @"NSClassName"));
+    }
+    return cls;
 }
 
 static NSMutableArray *g_nib_objects; /* what the nib made, kept: the application's delegate is weak */
@@ -177,10 +183,12 @@ static void adopt_main_nib_delegate(void) {
         NSString *owner = custom_class(&nib, nib_ref(&nib, i, @"NSSource"));
         if (!owner || !([owner isEqualToString:@"NSApplication"] || [NSApp isKindOfClass:NSClassFromString(owner) ?: [NSNull class]]))
             continue;
-        NSString *name = custom_class(&nib, nib_ref(&nib, i, @"NSDestination"));
+        int64_t dest = nib_ref(&nib, i, @"NSDestination");
+        NSString *name = custom_class(&nib, dest);
         Class cls = name ? NSClassFromString(name) : Nil;
         if (!cls) {
-            hk_log("main nib: the application's delegate class %s is not loaded", name.UTF8String ?: "?");
+            hk_log("main nib: the application's delegate class %s (raw=%s) is not loaded",
+                   name.UTF8String ?: "?", (dest >= 0 ? nib_class(&nib, (uint32_t)dest).UTF8String : NULL) ?: "?");
             continue;
         }
         id obj = [[cls alloc] init];

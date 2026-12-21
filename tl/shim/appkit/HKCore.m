@@ -136,6 +136,21 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
     if (wantsLayer && !_layer) (void)[self layer];
 }
 
+- (NSUInteger)allowedTouchTypes {
+    NSNumber *v = objc_getAssociatedObject(self, @selector(allowedTouchTypes));
+    return v ? v.unsignedIntegerValue : 0;
+}
+- (void)setAllowedTouchTypes:(NSUInteger)types {
+    objc_setAssociatedObject(self, @selector(allowedTouchTypes), @(types), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+- (BOOL)acceptsTouchEvents {
+    NSNumber *v = objc_getAssociatedObject(self, @selector(acceptsTouchEvents));
+    return v ? v.boolValue : NO;
+}
+- (void)setAcceptsTouchEvents:(BOOL)accepts {
+    objc_setAssociatedObject(self, @selector(acceptsTouchEvents), @(accepts), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 - (CALayer *)makeBackingLayer { return [CALayer layer]; }
 
 - (CALayer *)layer {
@@ -244,8 +259,19 @@ static NSHashTable *hk_hosted_uiview_table(void) {
     return table;
 }
 
+#if TARGET_OS_IPHONE
+extern void hk_install_webkit_compat(void);
+#endif
+
 static void hk_register_hosted_uiview(id view) {
     if (!view) return;
+#if TARGET_OS_IPHONE
+    hk_install_webkit_compat();
+    SEL lp = sel_registerName("setAllowsLinkPreview:");
+    if ([view respondsToSelector:lp]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(view, lp, NO);
+    }
+#endif
     @synchronized(hk_hosted_uiview_table()) {
         [hk_hosted_uiview_table() addObject:view];
     }
@@ -919,8 +945,18 @@ static void restack(void) {
         if (![out containsObject:w]) [out addObject:w];
     [g_windows setArray:out];
 }
+- (BOOL)isResizable { return (_styleMask & NSWindowStyleMaskResizable) != 0; }
+- (void)setMovable:(BOOL)flag { (void)flag; }
 - (void)hk_show {
     BOOL was = _visible;
+    if (!was && !getenv("HENGE_TL_NO_AUTO_FULLSCREEN") &&
+        (_styleMask & (NSWindowStyleMaskTitled | NSWindowStyleMaskResizable)) != 0 &&
+        _frame.size.width >= 200 && _frame.size.height >= 150) {
+        NSRect sf = [[NSScreen mainScreen] frame];
+        if (sf.size.width > 0 && sf.size.height > 0 && !NSEqualRects(_frame, sf)) {
+            [self setFrame:sf display:YES];
+        }
+    }
     [g_windows removeObjectIdenticalTo:self];
     [g_windows addObject:self];
     restack();
@@ -1174,6 +1210,33 @@ static BOOL is_mouse(NSEventType t) {
 - (void)miniaturize:(id)sender {}
 - (void)deminiaturize:(id)sender {}
 - (void)zoom:(id)sender {}
+- (void)performMiniaturize:(id)sender { [self miniaturize:sender]; }
+- (void)performZoom:(id)sender { [self zoom:sender]; }
+- (void)setRestorable:(BOOL)flag { (void)flag; }
+- (NSInteger)tabbingMode { return [objc_getAssociatedObject(self, _cmd) integerValue]; }
+- (void)setTabbingMode:(NSInteger)mode { objc_setAssociatedObject(self, @selector(tabbingMode), @(mode), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSString *)tabbingIdentifier { return objc_getAssociatedObject(self, _cmd) ?: @""; }
+- (void)setTabbingIdentifier:(NSString *)ident { objc_setAssociatedObject(self, @selector(tabbingIdentifier), [ident copy], OBJC_ASSOCIATION_COPY_NONATOMIC); }
+- (NSUInteger)sharingType { NSNumber *n = objc_getAssociatedObject(self, _cmd); return n ? n.unsignedIntegerValue : 1; }
+- (void)setSharingType:(NSUInteger)type { objc_setAssociatedObject(self, @selector(sharingType), @(type), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSInteger)animationBehavior { return [objc_getAssociatedObject(self, _cmd) integerValue]; }
+- (void)setAnimationBehavior:(NSInteger)behavior { objc_setAssociatedObject(self, @selector(animationBehavior), @(behavior), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSInteger)toolbarStyle { return [objc_getAssociatedObject(self, _cmd) integerValue]; }
+- (void)setToolbarStyle:(NSInteger)style { objc_setAssociatedObject(self, @selector(toolbarStyle), @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSInteger)titlebarSeparatorStyle { return [objc_getAssociatedObject(self, _cmd) integerValue]; }
+- (void)setTitlebarSeparatorStyle:(NSInteger)style { objc_setAssociatedObject(self, @selector(titlebarSeparatorStyle), @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (BOOL)hidesOnDeactivate { return [objc_getAssociatedObject(self, _cmd) boolValue]; }
+- (void)setHidesOnDeactivate:(BOOL)flag { objc_setAssociatedObject(self, @selector(hidesOnDeactivate), @(flag), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (BOOL)canHide { NSNumber *n = objc_getAssociatedObject(self, _cmd); return n ? n.boolValue : YES; }
+- (void)setCanHide:(BOOL)flag { objc_setAssociatedObject(self, @selector(canHide), @(flag), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (BOOL)allowsConcurrentViewDrawing { NSNumber *n = objc_getAssociatedObject(self, _cmd); return n ? n.boolValue : YES; }
+- (void)setAllowsConcurrentViewDrawing:(BOOL)flag { objc_setAssociatedObject(self, @selector(allowsConcurrentViewDrawing), @(flag), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSSize)contentAspectRatio { NSValue *v = objc_getAssociatedObject(self, _cmd); NSSize s = CGSizeZero; if (v) [v getValue:&s size:sizeof s]; return s; }
+- (void)setContentAspectRatio:(NSSize)ratio { objc_setAssociatedObject(self, @selector(contentAspectRatio), [NSValue valueWithBytes:&ratio objCType:@encode(NSSize)], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSSize)resizeIncrements { NSValue *v = objc_getAssociatedObject(self, _cmd); NSSize s = CGSizeMake(1, 1); if (v) [v getValue:&s size:sizeof s]; return s; }
+- (void)setResizeIncrements:(NSSize)inc { objc_setAssociatedObject(self, @selector(resizeIncrements), [NSValue valueWithBytes:&inc objCType:@encode(NSSize)], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSSize)contentResizeIncrements { NSValue *v = objc_getAssociatedObject(self, _cmd); NSSize s = CGSizeMake(1, 1); if (v) [v getValue:&s size:sizeof s]; return s; }
+- (void)setContentResizeIncrements:(NSSize)inc { objc_setAssociatedObject(self, @selector(contentResizeIncrements), [NSValue valueWithBytes:&inc objCType:@encode(NSSize)], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
 - (void)setTitleWithRepresentedFilename:(NSString *)f { self.title = f.lastPathComponent; }
 - (void)disableCursorRects {}
 - (void)enableCursorRects {}

@@ -17,6 +17,8 @@ void hk_log(const char *fmt, ...) {
 static pthread_mutex_t g_said_lock = PTHREAD_MUTEX_INITIALIZER;
 static CFMutableSetRef g_said;
 
+extern void tl_gap_record(const char *kind, const char *detail);
+
 static void say_once(id self, SEL sel, BOOL meta) {
     char key[512];
     snprintf(key, sizeof key, "%c[%s %s]", meta ? '+' : '-', meta ? class_getName((Class)self) : object_getClassName(self),
@@ -28,7 +30,10 @@ static void say_once(id self, SEL sel, BOOL meta) {
     if (fresh) CFSetAddValue(g_said, k);
     pthread_mutex_unlock(&g_said_lock);
     CFRelease(k);
-    if (fresh) hk_log("not implemented, answers 0: %s", key);
+    if (fresh) {
+        tl_gap_record("objc", key);
+        hk_log("not implemented, answers 0: %s", key);
+    }
 }
 
 /* An unknown selector's real signature is unknown: answer as "returns an object, takes nothing", so the return

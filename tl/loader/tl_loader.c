@@ -19,7 +19,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
@@ -84,6 +86,12 @@ static TlImage *g_ns_main[TL_MAX_NS]; /* each namespace's executable */
 static int g_loading_ns;              /* the namespace being loaded and bound (under g_lock) */
 static TlImage *main_of(int ns) { return ns >= 0 && ns < TL_MAX_NS ? g_ns_main[ns] : NULL; }
 
+typedef struct TlKqWatch {
+    int kq;
+    uint64_t udata;
+    int is64;
+} TlKqWatch;
+
 /* A process started inside the app (processes as threads). */
 typedef struct TlProc {
     int ns, parent_ns;
@@ -95,6 +103,8 @@ typedef struct TlProc {
     int done, status, kill_requested;
     void *exit_watchers[16]; /* dispatch sources standing in for DISPATCH_SOURCE_TYPE_PROC on this pid */
     int nexit_watchers;
+    TlKqWatch kq_watchers[16]; /* kqueue EVFILT_USER proxies standing in for EVFILT_PROC on this pid */
+    int nkq_watchers;
 } TlProc;
 static TlProc *g_procs[TL_MAX_NS];
 static int g_main_argc; /* the program's own arguments (not its host's), once its main runs */
@@ -203,10 +213,58 @@ typedef struct TlMissing {
     int called;
 } TlMissing;
 
+#define TL_GAP_RING_SIZE 32
+#define TL_GAP_ENTRY_LEN 160
+static char g_gap_ring[TL_GAP_RING_SIZE][TL_GAP_ENTRY_LEN];
+static uint32_t g_gap_seq = 0;
+static volatile int g_gap_lock = 0;
+
+void tl_gap_record(const char *kind, const char *detail) {
+    if (!kind || !detail) return;
+    char entry[TL_GAP_ENTRY_LEN];
+    snprintf(entry, sizeof entry, "[%s] %s", kind, detail);
+    while (__atomic_test_and_set(&g_gap_lock, __ATOMIC_ACQUIRE)) {}
+    uint32_t count = g_gap_seq < TL_GAP_RING_SIZE ? g_gap_seq : TL_GAP_RING_SIZE;
+    for (uint32_t i = 0; i < count; i++) {
+        if (strcmp(g_gap_ring[i], entry) == 0) {
+            __atomic_clear(&g_gap_lock, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    uint32_t slot = g_gap_seq % TL_GAP_RING_SIZE;
+    memcpy(g_gap_ring[slot], entry, sizeof entry);
+    g_gap_ring[slot][TL_GAP_ENTRY_LEN - 1] = '\0';
+    g_gap_seq++;
+    __atomic_clear(&g_gap_lock, __ATOMIC_RELEASE);
+}
+
+/* Async-signal-safe: no malloc, no stdio, no blocking locks. */
+void tl_gap_dump_fd(int fd) {
+    if (fd < 0) return;
+    uint32_t total = __atomic_load_n(&g_gap_seq, __ATOMIC_RELAXED);
+    if (total == 0) return;
+    static const char hdr[] = "--- recent compatibility gaps ---\n";
+    (void)write(fd, hdr, sizeof(hdr) - 1);
+    uint32_t count = total < TL_GAP_RING_SIZE ? total : TL_GAP_RING_SIZE;
+    uint32_t start = total >= TL_GAP_RING_SIZE ? (total % TL_GAP_RING_SIZE) : 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *s = g_gap_ring[(start + i) % TL_GAP_RING_SIZE];
+        size_t len = 0;
+        while (len < TL_GAP_ENTRY_LEN - 1 && s[len] != '\0') len++;
+        if (len > 0) {
+            (void)write(fd, "  ", 2);
+            (void)write(fd, s, len);
+            (void)write(fd, "\n", 1);
+        }
+    }
+}
+
 /* Reached through a missing symbol's stub: stops the program, or (soft_missing) returns 0, said once per symbol. */
 static uint64_t tl_missing_called(TlMissing *m) {
-    if (!__atomic_exchange_n(&m->called, 1, __ATOMIC_RELAXED))
+    if (!__atomic_exchange_n(&m->called, 1, __ATOMIC_RELAXED)) {
+        tl_gap_record("sym", m->name ? m->name : "?");
         tl_log("called a missing symbol: %s%s", m->name, g_host && g_host->soft_missing ? " (returns 0)" : "");
+    }
     if (g_host && g_host->soft_missing) return 0;
     fflush(NULL);
     abort();
@@ -2775,6 +2833,8 @@ static void run_initializers(TlImage *im) {
 static TlImage *g_pending[512];
 static int g_npending;
 
+static void *room_place_file(int fd, size_t len);
+
 static TlImage *load_one(const char *path, char *err, size_t errlen) {
     for (TlImage *im = g_images; im; im = im->next)
         if (!strcmp(im->path, path) && im->ns == g_loading_ns) return im;
@@ -2784,12 +2844,26 @@ static TlImage *load_one(const char *path, char *err, size_t errlen) {
     im->dir = strdup(path);
     char *slash = strrchr(im->dir, '/');
     if (slash) *slash = 0;
-    im->fd = open(path, O_RDONLY);
-    struct stat st;
-    if (im->fd < 0 || fstat(im->fd, &st)) { set_err(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
-    im->maplen = (size_t)st.st_size;
-    im->map = mmap(NULL, im->maplen, PROT_READ, MAP_PRIVATE, im->fd, 0);
-    if (im->map == MAP_FAILED) { set_err(err, errlen, "cannot read %s", path); return NULL; }
+    /* Reuse the read-only file mapping if another namespace already mapped this exact path. */
+    for (TlImage *other = g_images; other; other = other->next) {
+        if (other->path && !strcmp(other->path, path) && other->map && other->map != MAP_FAILED && other->maplen > 0) {
+            im->fd = -1;
+            im->map = other->map;
+            im->maplen = other->maplen;
+            break;
+        }
+    }
+    if (!im->map) {
+        im->fd = open(path, O_RDONLY);
+        struct stat st;
+        if (im->fd < 0 || fstat(im->fd, &st)) { set_err(err, errlen, "cannot open %s: %s", path, strerror(errno)); return NULL; }
+        im->maplen = (size_t)st.st_size;
+        im->map = mmap(NULL, im->maplen, PROT_READ, MAP_PRIVATE, im->fd, 0);
+        if (im->map == MAP_FAILED && g_host && g_host->high_rooms) {
+            im->map = room_place_file(im->fd, im->maplen);
+        }
+        if (im->map == MAP_FAILED) { set_err(err, errlen, "cannot read %s: %s", path, strerror(errno)); return NULL; }
+    }
     if (parse(im, err, errlen) || map_segments(im, err, errlen)) return NULL;
     if (im->fmh->filetype == MH_EXECUTE && !main_of(im->ns)) {
         if (im->ns < TL_MAX_NS) g_ns_main[im->ns] = im;
@@ -3253,6 +3327,8 @@ static int is_guest_program(const char *path) {
 }
 
 static void proc_finish(TlProc *p, int status) {
+    TlKqWatch kqs[16];
+    int nkq = 0;
     pthread_mutex_lock(&g_proc_lock);
     if (p->done) { /* already ended for its parent (SIGKILL): its thread has now ended too */
         pthread_mutex_unlock(&g_proc_lock);
@@ -3262,11 +3338,30 @@ static void proc_finish(TlProc *p, int status) {
     p->done = 1;
     int n = p->nexit_watchers;
     p->nexit_watchers = 0;
+    nkq = p->nkq_watchers;
+    if (nkq > 0) memcpy(kqs, p->kq_watchers, (size_t)nkq * sizeof(TlKqWatch));
+    p->nkq_watchers = 0;
     pthread_cond_broadcast(&g_proc_cond);
     pthread_mutex_unlock(&g_proc_lock);
     for (int i = 0; i < n; i++) {
         dispatch_source_merge_data((dispatch_source_t)p->exit_watchers[i], DISPATCH_PROC_EXIT);
         dispatch_release((dispatch_source_t)p->exit_watchers[i]);
+    }
+    for (int i = 0; i < nkq; i++) {
+        if (kqs[i].is64) {
+            struct kevent64_s ev = {0};
+            ev.ident = (uint64_t)(uint32_t)p->pid;
+            ev.filter = EVFILT_USER;
+            ev.flags = EV_ADD | EV_ENABLE | EV_CLEAR;
+            ev.fflags = NOTE_TRIGGER;
+            ev.udata = kqs[i].udata;
+            kevent64(kqs[i].kq, &ev, 1, NULL, 0, 0, NULL);
+        } else {
+            struct kevent ev = {0};
+            EV_SET(&ev, (uintptr_t)(uint32_t)p->pid, EVFILT_USER, EV_ADD | EV_ENABLE | EV_CLEAR, NOTE_TRIGGER, 0,
+                   (void *)(uintptr_t)kqs[i].udata);
+            kevent(kqs[i].kq, &ev, 1, NULL, 0, NULL);
+        }
     }
     if (!getenv("TL_NO_SIGCHLD")) kill(getpid(), SIGCHLD); /* as the kernel tells a parent (libuv reaps its children on it) */
 }
@@ -3292,6 +3387,147 @@ static dispatch_source_t rt_dispatch_source_create(dispatch_source_type_t type, 
         }
     }
     return dispatch_source_create(type, handle, mask, queue);
+}
+
+/* Same for kqueue EVFILT_PROC watches (libuv / Chromium / Node.js): fake in-process PIDs do not exist in XNU, so
+   the kernel would immediately return ESRCH/NOTE_EXIT, tricking the parent into calling blocking waitpid() on a
+   still-running daemon child. Proxy EVFILT_PROC on fake PIDs via EVFILT_USER triggered by proc_finish(). */
+static int rt_kq_register_proc(TlProc *p, int kq, uint64_t udata, int is64, int del) {
+    int already_done = 0;
+    pthread_mutex_lock(&g_proc_lock);
+    if (del) {
+        for (int i = 0; i < p->nkq_watchers; i++) {
+            if (p->kq_watchers[i].kq == kq) {
+                p->kq_watchers[i] = p->kq_watchers[--p->nkq_watchers];
+                break;
+            }
+        }
+    } else if (p->done) {
+        already_done = 1;
+    } else {
+        int found = 0;
+        for (int i = 0; i < p->nkq_watchers; i++) {
+            if (p->kq_watchers[i].kq == kq) {
+                p->kq_watchers[i].udata = udata;
+                p->kq_watchers[i].is64 = is64;
+                found = 1;
+                break;
+            }
+        }
+        if (!found && p->nkq_watchers < 16) {
+            p->kq_watchers[p->nkq_watchers++] = (TlKqWatch){kq, udata, is64};
+        }
+    }
+    pthread_mutex_unlock(&g_proc_lock);
+    return already_done;
+}
+
+static int rt_kevent(int kq, const struct kevent *changelist, int nchanges, struct kevent *eventlist, int nevents,
+                     const struct timespec *timeout) {
+    int has_fake = 0;
+    if (changelist && nchanges > 0) {
+        for (int i = 0; i < nchanges; i++) {
+            if (changelist[i].filter == EVFILT_PROC && changelist[i].ident <= 0x7FFFFFFFull &&
+                proc_of_pid((pid_t)changelist[i].ident)) {
+                has_fake = 1;
+                break;
+            }
+        }
+    }
+    int rc;
+    if (!has_fake) {
+        rc = kevent(kq, changelist, nchanges, eventlist, nevents, timeout);
+    } else {
+        struct kevent *mods = malloc((size_t)nchanges * sizeof(*mods));
+        if (!mods) return kevent(kq, changelist, nchanges, eventlist, nevents, timeout);
+        memcpy(mods, changelist, (size_t)nchanges * sizeof(*mods));
+        for (int i = 0; i < nchanges; i++) {
+            if (mods[i].filter == EVFILT_PROC && mods[i].ident <= 0x7FFFFFFFull) {
+                TlProc *p = proc_of_pid((pid_t)mods[i].ident);
+                if (p) {
+                    int del = (mods[i].flags & EV_DELETE) != 0;
+                    int done = rt_kq_register_proc(p, kq, (uint64_t)(uintptr_t)mods[i].udata, 0, del);
+                    mods[i].filter = EVFILT_USER;
+                    mods[i].data = 0;
+                    if (del) {
+                        mods[i].fflags = 0;
+                    } else {
+                        mods[i].flags = (uint16_t)(EV_ADD | EV_ENABLE | EV_CLEAR | (mods[i].flags & (EV_ONESHOT | EV_DISPATCH)));
+                        mods[i].fflags = done ? NOTE_TRIGGER : 0;
+                    }
+                }
+            }
+        }
+        rc = kevent(kq, mods, nchanges, eventlist, nevents, timeout);
+        free(mods);
+    }
+    if (rc > 0 && eventlist) {
+        for (int i = 0; i < rc; i++) {
+            if (eventlist[i].filter == EVFILT_USER && eventlist[i].ident <= 0x7FFFFFFFull) {
+                TlProc *p = proc_of_pid((pid_t)eventlist[i].ident);
+                if (p) {
+                    eventlist[i].filter = EVFILT_PROC;
+                    eventlist[i].fflags = NOTE_EXIT;
+                    eventlist[i].data = W_EXITCODE(p->status, 0);
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+static int rt_kevent64(int kq, const struct kevent64_s *changelist, int nchanges, struct kevent64_s *eventlist, int nevents,
+                       unsigned int flags, const struct timespec *timeout) {
+    int has_fake = 0;
+    if (changelist && nchanges > 0) {
+        for (int i = 0; i < nchanges; i++) {
+            if (changelist[i].filter == EVFILT_PROC && changelist[i].ident <= 0x7FFFFFFFull &&
+                proc_of_pid((pid_t)changelist[i].ident)) {
+                has_fake = 1;
+                break;
+            }
+        }
+    }
+    int rc;
+    if (!has_fake) {
+        rc = kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+    } else {
+        struct kevent64_s *mods = malloc((size_t)nchanges * sizeof(*mods));
+        if (!mods) return kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+        memcpy(mods, changelist, (size_t)nchanges * sizeof(*mods));
+        for (int i = 0; i < nchanges; i++) {
+            if (mods[i].filter == EVFILT_PROC && mods[i].ident <= 0x7FFFFFFFull) {
+                TlProc *p = proc_of_pid((pid_t)mods[i].ident);
+                if (p) {
+                    int del = (mods[i].flags & EV_DELETE) != 0;
+                    int done = rt_kq_register_proc(p, kq, mods[i].udata, 1, del);
+                    mods[i].filter = EVFILT_USER;
+                    mods[i].data = 0;
+                    if (del) {
+                        mods[i].fflags = 0;
+                    } else {
+                        mods[i].flags = (uint16_t)(EV_ADD | EV_ENABLE | EV_CLEAR | (mods[i].flags & (EV_ONESHOT | EV_DISPATCH)));
+                        mods[i].fflags = done ? NOTE_TRIGGER : 0;
+                    }
+                }
+            }
+        }
+        rc = kevent64(kq, mods, nchanges, eventlist, nevents, flags, timeout);
+        free(mods);
+    }
+    if (rc > 0 && eventlist) {
+        for (int i = 0; i < rc; i++) {
+            if (eventlist[i].filter == EVFILT_USER && eventlist[i].ident <= 0x7FFFFFFFull) {
+                TlProc *p = proc_of_pid((pid_t)eventlist[i].ident);
+                if (p) {
+                    eventlist[i].filter = EVFILT_PROC;
+                    eventlist[i].fflags = NOTE_EXIT;
+                    eventlist[i].data = W_EXITCODE(p->status, 0);
+                }
+            }
+        }
+    }
+    return rc;
 }
 
 static void *proc_thread(void *arg) {
@@ -3363,8 +3599,13 @@ static int spawn_in_process(pid_t *pid, const char *path, int parent_ns, char *c
     if (!p) return errno ? errno : ENOEXEC;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 16u << 20); /* a process's main thread gets a big stack */
-    int rc = pthread_create(&p->thread, &attr, proc_thread, p);
+    const size_t stacks[] = {8u << 20, 4u << 20, 2u << 20, 1u << 20};
+    int rc = EAGAIN;
+    for (size_t i = 0; i < sizeof(stacks) / sizeof(stacks[0]); i++) {
+        pthread_attr_setstacksize(&attr, stacks[i]);
+        rc = pthread_create(&p->thread, &attr, proc_thread, p);
+        if (rc != EAGAIN && rc != ENOMEM) break;
+    }
     pthread_attr_destroy(&attr);
     if (rc) return rc;
     if (pid) *pid = p->pid;
@@ -3593,6 +3834,11 @@ static int rt_waitid(idtype_t idtype, id_t id, siginfo_t *info, int options) {
     TlProc *p = idtype == P_PID ? proc_of_pid((pid_t)id) : NULL;
     if (!p) return waitid(idtype, id, info, options);
     pthread_mutex_lock(&g_proc_lock);
+    if (p->done == 2) {
+        pthread_mutex_unlock(&g_proc_lock);
+        errno = ECHILD;
+        return -1;
+    }
     while (!p->done && !(options & WNOHANG)) pthread_cond_wait(&g_proc_cond, &g_proc_lock);
     if (info) memset(info, 0, sizeof *info);
     if (p->done) {
@@ -3608,13 +3854,14 @@ static pid_t rt_waitpid(pid_t pid, int *status, int options) {
     TlProc *only = pid > 0 ? proc_of_pid(pid) : NULL;
     if (pid > 0 && !only) return waitpid(pid, status, options);
     pthread_mutex_lock(&g_proc_lock);
+    int logged_wait = 0;
     for (;;) {
         int children = 0;
         for (int i = 1; i < TL_MAX_NS; i++) {
             TlProc *p = g_procs[i];
-            if (!p || (only && p != only) || (!only && p->parent_ns != ns)) continue;
+            if (!p || p->done == 2 || (only && p != only) || (!only && p->parent_ns != ns)) continue;
             children++;
-            if (p->done && p->done != 2) {
+            if (p->done) {
                 p->done = 2; /* reaped */
                 if (status) *status = W_EXITCODE(p->status, 0);
                 pid_t r = p->pid;
@@ -3632,6 +3879,10 @@ static pid_t rt_waitpid(pid_t pid, int *status, int options) {
             pthread_mutex_unlock(&g_proc_lock);
             return 0;
         }
+        if (!logged_wait) {
+            logged_wait = 1;
+            tl_log("rt_waitpid: waiting for pid=%#x options=%#x (ns=%d, children=%d)", pid, options, ns, children);
+        }
         pthread_cond_wait(&g_proc_cond, &g_proc_lock);
     }
 }
@@ -3640,7 +3891,11 @@ static pid_t rt_waitpid(pid_t pid, int *status, int options) {
 static void rt_exit(int code) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns ? g_procs[ns] : NULL;
-    if (!p) exit(code);
+    if (!p) {
+        tl_log("main app called exit(%d)", code);
+        fflush(NULL);
+        exit(code);
+    }
     tl_log("process %d called exit(%d)", ns, code);
     fflush(NULL);
     proc_finish(p, code & 0xFF);
@@ -3649,7 +3904,11 @@ static void rt_exit(int code) {
 static void rt__exit(int code) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns ? g_procs[ns] : NULL;
-    if (!p) _exit(code);
+    if (!p) {
+        tl_log("main app called _exit(%d)", code);
+        fflush(NULL);
+        _exit(code);
+    }
     proc_finish(p, code & 0xFF);
     pthread_exit(NULL);
 }
@@ -3808,15 +4067,84 @@ static int builtin_output(const char *path, char *const argv[], char *out, size_
     } else if (!strcmp(tool, "/usr/bin/uname") || !strcmp(tool, "uname")) {
         if (!strcmp(arg, "-m") || !strcmp(arg, "-p")) snprintf(out, outlen, "%s\n", !strcmp(arg, "-m") ? "arm64" : "arm");
         else if (!strcmp(arg, "-r")) snprintf(out, outlen, "%s\n", release);
+        else if (!strcmp(arg, "-a")) snprintf(out, outlen, "Darwin MacRunner.local %s Darwin Kernel Version %s arm64\n", release, release);
         else if (!*arg || !strcmp(arg, "-s")) snprintf(out, outlen, "Darwin\n");
         else return -1;
+    } else if (!strcmp(tool, "/usr/sbin/scutil") || !strcmp(tool, "scutil")) {
+        if (!strcmp(arg, "--proxy")) {
+            snprintf(out, outlen, "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}\n");
+        } else if (!strcmp(arg, "--dns")) {
+            snprintf(out, outlen, "DNS configuration\n\nresolver #1\n  nameserver[0] : 1.1.1.1\n");
+        } else if (!strcmp(arg, "--get")) {
+            snprintf(out, outlen, "MacRunner\n");
+        } else {
+            snprintf(out, outlen, "Network information\n");
+        }
+    } else if (!strcmp(tool, "/bin/hostname") || !strcmp(tool, "hostname")) {
+        snprintf(out, outlen, "MacRunner.local\n");
+    } else if (!strcmp(tool, "/usr/bin/whoami") || !strcmp(tool, "whoami")) {
+        snprintf(out, outlen, "mobile\n");
+    } else if (!strcmp(tool, "/usr/bin/id") || !strcmp(tool, "id")) {
+        if (!strcmp(arg, "-u")) snprintf(out, outlen, "501\n");
+        else if (!strcmp(arg, "-un")) snprintf(out, outlen, "mobile\n");
+        else snprintf(out, outlen, "uid=501(mobile) gid=501(mobile)\n");
+    } else if (!strcmp(tool, "/usr/bin/arch") || !strcmp(tool, "arch")) {
+        snprintf(out, outlen, "arm64\n");
+    } else if (!strcmp(tool, "/usr/sbin/sysctl") || !strcmp(tool, "sysctl")) {
+        const char *key = arg;
+        int bare = 0;
+        if (!strncmp(arg, "-n ", 3)) { bare = 1; key = arg + 3; }
+        else if (!strcmp(arg, "-n") && argv && argv[1] && argv[2]) { bare = 1; key = argv[2]; }
+        if (!strcmp(key, "hw.ncpu") || !strcmp(key, "hw.logicalcpu") || !strcmp(key, "hw.physicalcpu")) {
+            snprintf(out, outlen, bare ? "4\n" : "%s: 4\n", key);
+        } else if (!strcmp(key, "hw.memsize")) {
+            uint64_t mem = 4ull * 1024ull * 1024ull * 1024ull;
+            size_t mn = sizeof mem;
+            sysctlbyname("hw.memsize", &mem, &mn, NULL, 0);
+            snprintf(out, outlen, bare ? "%llu\n" : "%s: %llu\n", key, (unsigned long long)mem);
+        } else if (!strcmp(key, "machdep.cpu.brand_string")) {
+            snprintf(out, outlen, bare ? "Apple Silicon\n" : "%s: Apple Silicon\n", key);
+        } else if (!strcmp(key, "kern.osrelease")) {
+            snprintf(out, outlen, bare ? "%s\n" : "%s: %s\n", key, release);
+        } else if (!strcmp(key, "kern.osproductversion")) {
+            snprintf(out, outlen, bare ? "%s\n" : "%s: %s\n", key, version);
+        } else if (!strcmp(key, "kern.osversion")) {
+            snprintf(out, outlen, bare ? "%s\n" : "%s: %s\n", key, build);
+        } else {
+            return -1;
+        }
+    } else if (!strcmp(tool, "/usr/bin/defaults") || !strcmp(tool, "defaults")) {
+        int is_style = (strstr(arg, "AppleInterfaceStyle") != NULL);
+        if (!is_style && argv) {
+            for (int i = 1; argv[i]; i++)
+                if (strstr(argv[i], "AppleInterfaceStyle")) { is_style = 1; break; }
+        }
+        if (is_style) snprintf(out, outlen, "Dark\n");
+        else if (outlen) out[0] = '\0';
+    } else if (!strcmp(tool, "/usr/bin/which") || !strcmp(tool, "which")) {
+        if (!strcmp(arg, "scutil") || !strcmp(arg, "sysctl")) snprintf(out, outlen, "/usr/sbin/%s\n", arg);
+        else if (!strcmp(arg, "sw_vers") || !strcmp(arg, "uname") || !strcmp(arg, "defaults") ||
+                 !strcmp(arg, "whoami") || !strcmp(arg, "id") || !strcmp(arg, "arch") ||
+                 !strcmp(arg, "env") || !strcmp(arg, "pbpaste") || !strcmp(arg, "osascript") || !strcmp(arg, "open"))
+            snprintf(out, outlen, "/usr/bin/%s\n", arg);
+        else if (!strcmp(arg, "hostname")) snprintf(out, outlen, "/bin/hostname\n");
+        else return -1;
+    } else if (!strcmp(tool, "/usr/bin/env") || !strcmp(tool, "env")) {
+        if (*arg) return -1;
+        const char *home = getenv("HOME");
+        snprintf(out, outlen, "HOME=%s\nUSER=mobile\nLANG=en_US.UTF-8\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n",
+                 home ? home : "/var/mobile");
+    } else if (!strcmp(tool, "/usr/bin/pbpaste") || !strcmp(tool, "pbpaste") ||
+               !strcmp(tool, "/usr/bin/osascript") || !strcmp(tool, "osascript") ||
+               !strcmp(tool, "/usr/bin/open") || !strcmp(tool, "open")) {
+        if (outlen) out[0] = '\0';
     } else
         return -1;
     return 0;
 }
 
 static int builtin_tool(pid_t *pid, const char *path, const void *fa, int parent_ns, char *const argv[], char *const envp[]) {
-    char out[256];
+    char out[1024];
     if (builtin_output(path, argv, out, sizeof out)) return -1;
     pthread_mutex_lock(&g_spawn_fds_lock);
     TlSpawnFds *f = fa ? spawn_fds(*(const void *const *)fa, 0) : NULL;
@@ -4105,7 +4433,7 @@ static int rt_pclose(FILE *f) {
 /* For the host's NSTask (Henge's AppKit): a tool answered here writes its output to out_fd and ends at once (0);
    a program of the app's own starts as a process inside (its pid); anything else is refused (-1). */
 pid_t tl_task_launch(const char *path, char *const argv[], int out_fd, const void *caller) {
-    char out[256];
+    char out[1024];
     int ns = ns_of(caller);
     if (!builtin_output(path, argv, out, sizeof out)) {
         if (out_fd >= 0) (void)!write(out_fd, out, strlen(out));
@@ -4117,6 +4445,7 @@ pid_t tl_task_launch(const char *path, char *const argv[], int out_fd, const voi
     if (g_host && g_host->processes_as_threads && is_guest_program(path) && wanted_process(argv) &&
         !spawn_in_process(&pid, path, ns, argv, environ))
         return pid;
+    tl_gap_record("spawn", path ? path : "?");
     tl_log("the program tried to start another process: %s (NSTask; refused, as on iOS)", path ? path : "?");
     return -1;
 }
@@ -4142,6 +4471,7 @@ static int rt_posix_spawn(pid_t *pid, const char *path, const void *fa, const vo
         int rc = builtin_tool(pid, path, fa, ns_of(__builtin_return_address(0)), argv, envp);
         if (rc >= 0) return rc;
     }
+    tl_gap_record("spawn", path ? path : "?");
     tl_log("the program tried to start another process: %s (refused, as on iOS)", path ? path : "?");
     return EPERM;
 }
@@ -4331,21 +4661,34 @@ static void log_free_address_space(void) {
      gets its address but only its upper half is mapped: the lower half stays for others (V8, the host's JIT view);
    - smaller blocks go where nothing is mapped yet, which may be such an unused lower half. */
 typedef struct { uint8_t *at; size_t len; } TlRoomUse;
-static TlRoomUse g_room_used[32];
+#define TL_ROOM_USED_MAX 512
+#define TL_SPARE_USED_MAX 512
+static TlRoomUse g_room_used[TL_ROOM_USED_MAX];
 static int g_room_nused;
 static uint8_t *g_room_pools; /* where the first 32 GB block went: the next 16 GB block overlaps it */
 /* Never-used tops of the big blocks (PartitionAlloc's second pool, Oilpan's cage), for small reservations once the
    held room is full: their owners use them from the bottom, and reach their top half only past 8 GB. */
 static TlRoomUse g_room_spare[4];
 static int g_room_nspare;
+static TlRoomUse g_spare_used[TL_SPARE_USED_MAX];
+static int g_nspare_used;
 static pthread_mutex_t g_room_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int room_held(uint8_t *at, size_t len) {
-    for (int i = 0; i < g_host->high_rooms; i++) {
-        uint8_t *lo = g_host->high_room[i], *hi = lo + g_host->high_room_bytes[i];
-        if (at >= lo && at + len <= hi) return 1;
+    uint8_t *cur = at, *end = at + len;
+    while (cur < end) {
+        int advanced = 0;
+        for (int i = 0; i < g_host->high_rooms; i++) {
+            uint8_t *lo = g_host->high_room[i], *hi = lo + g_host->high_room_bytes[i];
+            if (cur >= lo && cur < hi) {
+                cur = hi;
+                advanced = 1;
+                break;
+            }
+        }
+        if (!advanced) return 0;
     }
-    return 0;
+    return 1;
 }
 static int room_unused(uint8_t *at, size_t len) {
     for (int i = 0; i < g_room_nused; i++)
@@ -4353,7 +4696,18 @@ static int room_unused(uint8_t *at, size_t len) {
     return 1;
 }
 static void room_use(uint8_t *at, size_t len) {
-    if (g_room_nused < 32) g_room_used[g_room_nused++] = (TlRoomUse){at, len};
+    for (int i = 0; i < g_room_nused; i++) {
+        if (g_room_used[i].at + g_room_used[i].len == at) {
+            g_room_used[i].len += len;
+            return;
+        }
+        if (at + len == g_room_used[i].at) {
+            g_room_used[i].at = at;
+            g_room_used[i].len += len;
+            return;
+        }
+    }
+    if (g_room_nused < TL_ROOM_USED_MAX) g_room_used[g_room_nused++] = (TlRoomUse){at, len};
 }
 
 /* Whether [at, at + len) is still nothing but inaccessible reservation (the host's hold, or one placed here): never
@@ -4388,6 +4742,13 @@ static void *room_place_prot(size_t len, int prot) {
     if (len > ((size_t)4 << 30)) {
         size_t core = len + TL_PAGE - ((size_t)4 << 30);
         if (core >= ((size_t)64 << 20) && !(core & (core - 1))) slack = len - core, len = core; /* 4 GB alignment */
+    }
+    /* Keep the 16 GB-aligned slot (0x7400000000) free for Oilpan's CagedHeap, which requires 16 GB and cannot
+       step down to 8 GB, whereas V8's sandbox probe (slack > 0) steps down cleanly to 8 GB at 0x7200000000. */
+    if (slack && len >= ((size_t)16 << 30)) {
+        tl_log("a %.1f GB V8 sandbox reservation deferred so Oilpan's 16 GB cage fits (V8 will step down to 8 GB)",
+               (double)len / (1 << 30));
+        return NULL;
     }
     /* The alignment its size implies (the largest power of two in it, at most 32 GB); 4 GB for V8's padded requests. */
     size_t align = TL_PAGE;
@@ -4443,19 +4804,17 @@ static void *room_place_prot(size_t len, int prot) {
                 at = map = c;
                 room_use(c, len);
             }
-        static TlRoomUse spare_used[16];
-        static int nspare_used;
         for (int z = 0; z < g_room_nspare && !at && len < ((size_t)4 << 30) && !slack; z++) {
             uint8_t *zlo = g_room_spare[z].at, *zhi = zlo + g_room_spare[z].len;
             size_t a = align > ((size_t)256 << 20) ? ((size_t)256 << 20) : align;
             if (len < ((size_t)256 << 20) && a > ((size_t)16 << 20)) a = (size_t)16 << 20;
             for (uint8_t *c = (uint8_t *)(((uintptr_t)zlo + a - 1) & ~(uintptr_t)(a - 1)); c + len <= zhi && !at; c += a) {
                 int clash = 0;
-                for (int i = 0; i < nspare_used && !clash; i++)
-                    clash = c < spare_used[i].at + spare_used[i].len && spare_used[i].at < c + len;
+                for (int i = 0; i < g_nspare_used && !clash; i++)
+                    clash = c < g_spare_used[i].at + g_spare_used[i].len && g_spare_used[i].at < c + len;
                 if (!clash) {
                     at = map = c;
-                    if (nspare_used < 16) spare_used[nspare_used++] = (TlRoomUse){c, len};
+                    if (g_nspare_used < TL_SPARE_USED_MAX) g_spare_used[g_nspare_used++] = (TlRoomUse){c, len};
                     how = " (over a big block's never-used top)";
                 }
             }
@@ -4498,6 +4857,34 @@ static void *room_place_prot(size_t len, int prot) {
         pthread_mutex_unlock(&g_room_lock);
     }
     return r == map ? at : NULL;
+}
+
+static void *room_place_file(int fd, size_t len) {
+    if (!g_host || !g_host->high_rooms || len == 0) return MAP_FAILED;
+    size_t mlen = (len + TL_PAGE - 1) & ~(size_t)(TL_PAGE - 1);
+    uint8_t *at = NULL;
+    pthread_mutex_lock(&g_room_lock);
+    for (int z = 0; z < g_room_nspare && !at; z++) {
+        uint8_t *zlo = g_room_spare[z].at, *zhi = zlo + g_room_spare[z].len;
+        size_t step = (size_t)1 << 20; /* 1 MB alignment */
+        for (uint8_t *c = (uint8_t *)(((uintptr_t)zlo + step - 1) & ~(uintptr_t)(step - 1)); c + mlen <= zhi && !at; c += step) {
+            int clash = 0;
+            for (int i = 0; i < g_nspare_used && !clash; i++)
+                clash = c < g_spare_used[i].at + g_spare_used[i].len && g_spare_used[i].at < c + mlen;
+            if (!clash) {
+                at = c;
+                if (g_nspare_used < TL_SPARE_USED_MAX) g_spare_used[g_nspare_used++] = (TlRoomUse){c, mlen};
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_room_lock);
+    if (!at) return MAP_FAILED;
+    void *r = mmap(at, len, PROT_READ, MAP_FIXED | MAP_PRIVATE, fd, 0);
+    if (r == at) {
+        tl_log("mapped image file (%.1f MB) at %p in held spare room", (double)len / (1 << 20), at);
+        return r;
+    }
+    return MAP_FAILED;
 }
 
 static int rt_munmap(void *addr, size_t len) {
@@ -4798,6 +5185,62 @@ static char *tl_case_fix_at(int dirfd, const char *path, int allow_missing_leaf)
     return tl_case_fix_path(full, allow_missing_leaf);
 }
 
+/* Synthetic read-only macOS VFS overlay for common /System/Library paths that
+   macOS apps probe directly via POSIX open/stat/access (e.g. SystemVersion.plist
+   and HIServices cursor resources). Returns a temp file path or NULL. */
+static const char *tl_vfs_ensure_file(const char *name, const void *data, size_t len, char *out, size_t outlen) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    int n = snprintf(out, outlen, "%s/%s", tmp, name);
+    if (n < 0 || (size_t)n >= outlen) return NULL;
+    struct stat st;
+    if (stat(out, &st) == 0 && st.st_size > 0) return out;
+    int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return NULL;
+    (void)!write(fd, data, len);
+    close(fd);
+    return out;
+}
+
+static const char *tl_vfs_fallback_path(const char *path, char *buf, size_t buflen) {
+    if (!path || strncmp(path, "/System/Library/", 16) != 0) return NULL;
+    if (!strcmp(path, "/System/Library/CoreServices/SystemVersion.plist")) {
+        static const char plist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\"><dict>\n"
+            "<key>ProductName</key><string>macOS</string>\n"
+            "<key>ProductVersion</key><string>15.0</string>\n"
+            "<key>ProductBuildVersion</key><string>24A335</string>\n"
+            "</dict></plist>\n";
+        return tl_vfs_ensure_file("tl-vfs-SystemVersion.plist", plist, sizeof(plist) - 1, buf, buflen);
+    }
+    if (strstr(path, "HIServices.framework") && strstr(path, "cursors/")) {
+        size_t plen = strlen(path);
+        if (plen >= 10 && !strcmp(path + plen - 10, "info.plist")) {
+            static const char info[] =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\"><dict>\n"
+                "<key>hotx</key><real>0</real><key>hoty</key><real>0</real><key>frames</key><integer>1</integer>\n"
+                "</dict></plist>\n";
+            return tl_vfs_ensure_file("tl-vfs-cursor-info.plist", info, sizeof(info) - 1, buf, buflen);
+        }
+        if (plen >= 4 && (!strcmp(path + plen - 4, ".png") || !strcmp(path + plen - 4, ".pdf"))) {
+            /* Minimal valid 1x1 transparent PNG */
+            static const unsigned char png1x1[] = {
+                0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,
+                0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1f,0x15,0xc4,
+                0x89,0x00,0x00,0x00,0x0a,0x49,0x44,0x41,0x54,0x78,0x9c,0x63,0x00,0x01,0x00,0x00,
+                0x05,0x00,0x01,0x0d,0x0a,0x2d,0xb4,0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,
+                0x42,0x60,0x82
+            };
+            return tl_vfs_ensure_file("tl-vfs-cursor-1x1.png", png1x1, sizeof(png1x1), buf, buflen);
+        }
+    }
+    return NULL;
+}
+
 static int rt_open(const char *path, int oflag, ...) {
     mode_t mode = 0;
     if (oflag & O_CREAT) {
@@ -4814,6 +5257,14 @@ static int rt_open(const char *path, int oflag, ...) {
             r = (oflag & O_CREAT) ? open(f, oflag, mode) : open(f, oflag);
             e = errno;
             free(f);
+        }
+    }
+    if (r < 0 && e == ENOENT && !(oflag & (O_WRONLY | O_RDWR | O_CREAT))) {
+        char vbuf[PATH_MAX];
+        const char *vp = tl_vfs_fallback_path(path, vbuf, sizeof vbuf);
+        if (vp) {
+            r = open(vp, O_RDONLY);
+            e = errno;
         }
     }
     errno = e;
@@ -4853,6 +5304,14 @@ static FILE *rt_fopen(const char *path, const char *mode) {
             e = errno;
             free(f);
         }
+        if (!r && e == ENOENT && !may_create) {
+            char vbuf[PATH_MAX];
+            const char *vp = tl_vfs_fallback_path(path, vbuf, sizeof vbuf);
+            if (vp) {
+                r = fopen(vp, mode);
+                e = errno;
+            }
+        }
     }
     errno = e;
     return r;
@@ -4867,6 +5326,14 @@ static int rt_stat(const char *path, struct stat *st) {
             r = stat(f, st);
             e = errno;
             free(f);
+        }
+        if (r != 0 && e == ENOENT) {
+            char vbuf[PATH_MAX];
+            const char *vp = tl_vfs_fallback_path(path, vbuf, sizeof vbuf);
+            if (vp) {
+                r = stat(vp, st);
+                e = errno;
+            }
         }
     }
     errno = e;
@@ -4913,6 +5380,14 @@ static int rt_access(const char *path, int mode) {
             e = errno;
             free(f);
         }
+        if (r != 0 && e == ENOENT && !(mode & W_OK)) {
+            char vbuf[PATH_MAX];
+            const char *vp = tl_vfs_fallback_path(path, vbuf, sizeof vbuf);
+            if (vp) {
+                r = access(vp, mode);
+                e = errno;
+            }
+        }
     }
     errno = e;
     return r;
@@ -4951,9 +5426,85 @@ static char *rt_realpath(const char *path, char *out) {
     return r;
 }
 
+static int rt_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg) {
+    /* On iOS without extended-virtual-addressing, pthread stacks live in the cramped low VA region.
+       A 2 MiB default matches Rust std::thread (4x iOS's 512 KiB default), while capping oversized
+       secondary-thread requests (e.g. Go reading RLIMIT_STACK = 8 MiB) and falling back to 1 MiB /
+       512 KiB on EAGAIN prevents thread-pool exhaustion in multi-runtime apps like Electron + Go. */
+    const size_t min_stack = 2u << 20;
+    const size_t max_stack = 2u << 20;
+    pthread_attr_t local;
+    int destroy_local = 0;
+    size_t sz = min_stack;
+    if (attr) {
+        local = *attr;
+        if (pthread_attr_getstacksize(&local, &sz) != 0) sz = min_stack;
+    } else {
+        pthread_attr_init(&local);
+        destroy_local = 1;
+    }
+    if (sz < min_stack) sz = min_stack;
+    if (g_host && g_host->high_rooms && sz > max_stack) sz = max_stack;
+    pthread_attr_setstacksize(&local, sz);
+    int rc = pthread_create(thread, &local, start_routine, arg);
+    if (rc == EAGAIN || rc == ENOMEM) {
+        const size_t fallbacks[] = {1u << 20, 512u << 10};
+        for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+            if (fallbacks[i] >= sz) continue;
+            pthread_attr_setstacksize(&local, fallbacks[i]);
+            rc = pthread_create(thread, &local, start_routine, arg);
+            if (rc != EAGAIN && rc != ENOMEM) break;
+        }
+    }
+    if (destroy_local) pthread_attr_destroy(&local);
+    return rc;
+}
+
+static int rt_getrlimit(int resource, struct rlimit *rlp) {
+    int rc = getrlimit(resource, rlp);
+    if (rc == 0 && rlp) {
+        if (resource == RLIMIT_STACK) {
+            const rlim_t mac_stack = 8u * 1024u * 1024u;
+            if (rlp->rlim_cur < mac_stack) rlp->rlim_cur = mac_stack;
+            if (rlp->rlim_max != RLIM_INFINITY && rlp->rlim_max < mac_stack) rlp->rlim_max = mac_stack;
+        } else if (resource == RLIMIT_NOFILE) {
+            const rlim_t min_nofile = 4096u;
+            if (rlp->rlim_cur < min_nofile) rlp->rlim_cur = min_nofile;
+            if (rlp->rlim_max != RLIM_INFINITY && rlp->rlim_max < min_nofile) rlp->rlim_max = min_nofile;
+        }
+    }
+    return rc;
+}
+
+static int rt_sigaction(int sig, const struct sigaction *act, struct sigaction *oact) {
+    /* Protect Henge's JIT guard (SIGTRAP/SIGBUS), crash handlers, and SIGPIPE from being overwritten
+       by in-process child runtimes (e.g. Go's runtime.initsig installing handlers on every signal). */
+    int ns = ns_of(__builtin_return_address(0));
+    if (ns > 0 && act) {
+        switch (sig) {
+        case SIGTRAP:
+        case SIGBUS:
+        case SIGSEGV:
+        case SIGABRT:
+        case SIGILL:
+        case SIGFPE:
+        case SIGSYS:
+        case SIGPIPE:
+            if (oact) sigaction(sig, NULL, oact);
+            return 0;
+        default:
+            break;
+        }
+    }
+    return sigaction(sig, act, oact);
+}
+
 void *tl_runtime_lookup(const char *sym) {
     static const struct { const char *name; void *fn; } table[] = {
         {"_dlopen", (void *)rt_dlopen},
+        {"_pthread_create", (void *)rt_pthread_create},
+        {"_getrlimit", (void *)rt_getrlimit},
+        {"_sigaction", (void *)rt_sigaction},
         {"_mmap", (void *)rt_mmap},
         {"_mprotect", (void *)rt_mprotect},
         {"_munmap", (void *)rt_munmap},
@@ -5022,6 +5573,8 @@ void *tl_runtime_lookup(const char *sym) {
             {"_bootstrap_look_up", (void *)rt_bootstrap_look_up}, {"_bootstrap_register", (void *)rt_bootstrap_register},
             {"_audit_token_to_pid", (void *)rt_audit_token_to_pid},
             {"_dispatch_source_create", (void *)rt_dispatch_source_create},
+            {"_kevent", (void *)rt_kevent},
+            {"_kevent64", (void *)rt_kevent64},
             {"_task_set_exception_ports", (void *)rt_task_set_exception_ports},
             {"_posix_spawn_file_actions_adddup2", (void *)rt_posix_spawn_file_actions_adddup2},
             {"_posix_spawn_file_actions_destroy", (void *)rt_posix_spawn_file_actions_destroy},

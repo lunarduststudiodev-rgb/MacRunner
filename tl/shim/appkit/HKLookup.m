@@ -52,10 +52,16 @@ static Class own_class(const char *name) {
 /* They return void *, not Class: ARC would retain and autorelease a returned Class, and a root class that answers no
    messages (Chromium's CrZombie) takes that retain for a message to a freed object and stops the program. */
 Class tl_missing_class_by_name(const char *name); /* tl/loader/tl_stubs.m */
+#if TARGET_OS_IPHONE
+extern void hk_install_webkit_compat(void);
+#endif
 static void *hk_objc_getClass(const char *name) {
     Class own = own_class(name);
     if (own && getenv("HK_LOG_BYNAME")) hk_log("objc_getClass(%s): Henge's", name);
     Class c = own ?: objc_getClass(name);
+#if TARGET_OS_IPHONE
+    if (c && name && name[0] == 'W' && name[1] == 'K') hk_install_webkit_compat();
+#endif
     if (!c && (c = tl_missing_class_by_name(name))) hk_log("objc_getClass(%s): a stand-in (not on this system)", name);
     return (__bridge void *)c;
 }
@@ -73,6 +79,10 @@ OSStatus hk_sec_item_add(CFDictionaryRef attrs, CFTypeRef *result);
 OSStatus hk_sec_item_copy_matching(CFDictionaryRef query, CFTypeRef *result);
 OSStatus hk_sec_item_update(CFDictionaryRef query, CFDictionaryRef attrsToUpdate);
 OSStatus hk_sec_item_delete(CFDictionaryRef query);
+CFDictionaryRef hk_cfnetwork_copy_system_proxy_settings(void);
+void *hk_audio_component_find_next(void *inComponent, const void *inDesc);
+OSStatus hk_audio_unit_set_property(void *inUnit, uint32_t inID, uint32_t inScope, uint32_t inElement, const void *inData, uint32_t inDataSize);
+OSStatus hk_audio_unit_get_property(void *inUnit, uint32_t inID, uint32_t inScope, uint32_t inElement, void *outData, uint32_t *ioDataSize);
 
 void *hk_lookup(const char *install_name, const char *symbol) {
     if (!symbol || symbol[0] != '_') return NULL;
@@ -82,6 +92,10 @@ void *hk_lookup(const char *install_name, const char *symbol) {
     if (!strcmp(symbol, "_SecItemCopyMatching")) return (void *)hk_sec_item_copy_matching;
     if (!strcmp(symbol, "_SecItemUpdate")) return (void *)hk_sec_item_update;
     if (!strcmp(symbol, "_SecItemDelete")) return (void *)hk_sec_item_delete;
+    if (!strcmp(symbol, "_CFNetworkCopySystemProxySettings")) return (void *)hk_cfnetwork_copy_system_proxy_settings;
+    if (!strcmp(symbol, "_AudioComponentFindNext")) return (void *)hk_audio_component_find_next;
+    if (!strcmp(symbol, "_AudioUnitSetProperty")) return (void *)hk_audio_unit_set_property;
+    if (!strcmp(symbol, "_AudioUnitGetProperty")) return (void *)hk_audio_unit_get_property;
     static const struct { const char *name; void *fn; } by_name[] = {
         {"_objc_getClass", (void *)hk_objc_getClass}, {"_objc_lookUpClass", (void *)hk_objc_lookUpClass},
         {"_objc_getRequiredClass", (void *)hk_objc_getRequiredClass}, {"_objc_getMetaClass", (void *)hk_objc_getMetaClass},

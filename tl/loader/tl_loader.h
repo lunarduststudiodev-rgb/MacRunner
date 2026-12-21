@@ -115,6 +115,9 @@ void *tl_image_symbol(TlImage *image, const char *symbol);
 /* Symbols that were missing and bound to the reporting stub. */
 int tl_missing_count(void);
 const char *tl_missing_name(int index);
+/* Deduplicated ring buffer of recent compatibility gaps, dumped async-signal-safely on crash. */
+void tl_gap_record(const char *kind, const char *detail);
+void tl_gap_dump_fd(int fd);
 
 /* The usual TlHost.map_install_name on iOS: a macOS framework path to iOS's
    (no Versions/X; Mac Catalyst's /System/iOSSupport copies to the originals),

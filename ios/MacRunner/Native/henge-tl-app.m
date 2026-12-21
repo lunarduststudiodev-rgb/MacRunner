@@ -9,6 +9,9 @@
 #endif
 #include <dlfcn.h>
 #include <errno.h>
+#include <execinfo.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
@@ -36,8 +39,7 @@ static void log_line(const char *line) { fprintf(stderr, "%s\n", line); }
 static void *shim_lookup(const char *install_name, const char *symbol) {
     void *s = hk_lookup(install_name, symbol);
     if (s) return s;
-    char buf[1024];
-    if (install_name && *install_name && !tl_ios_map_install_name(install_name, buf, sizeof buf) && strncmp(symbol, "_OBJC_", 6))
+    if (symbol && symbol[0] == '_' && strncmp(symbol, "_OBJC_", 6))
         return dlsym(RTLD_DEFAULT, symbol + 1);
     return NULL;
 }
@@ -127,8 +129,12 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
             ]];
         else if (electron)
             /* Electron as one process (HENGE_TL_ELECTRON_SINGLE): its Node.js has already enabled V8's WebAssembly
-               trap handler in this process, and the renderer's second enabling would be fatal. */
-            [args addObjectsFromArray:@[@"--single-process", @"--disable-features=RemoteCoreAnimationAPI,WebAssemblyTrapHandler"]];
+               trap handler in this process, and the renderer's second enabling would be fatal. Keep GPU and network
+               services in-process too so no helper process loads a second copy of Electron Framework. */
+            [args addObjectsFromArray:@[
+                @"--single-process", @"--in-process-gpu", @"--enable-features=NetworkServiceInProcess2",
+                @"--disable-features=RemoteCoreAnimationAPI,WebAssemblyTrapHandler,SpareRendererForSitePerProcess",
+            ]];
         else
             [args addObjectsFromArray:@[@"--single-process", @"--disable-features=RemoteCoreAnimationAPI"]];
         [args addObjectsFromArray:@[
@@ -378,6 +384,68 @@ static void tl_gc_install(void) {}
 
 extern char **environ;
 
+static pthread_t g_wd_main_thread;
+static _Atomic int g_wd_running;
+static _Atomic int g_wd_beat;
+
+static void tl_freeze_sig_handler(int sig) {
+    (void)sig;
+    const char *hdr = "\n*** MAIN THREAD FREEZE DETECTED (>6s) ***\n--- main thread backtrace ---\n";
+    (void)write(STDERR_FILENO, hdr, strlen(hdr));
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    tl_gap_dump_fd(STDERR_FILENO);
+    const char *ftr = "--- end freeze dump ---\n";
+    (void)write(STDERR_FILENO, ftr, strlen(ftr));
+}
+
+static void *tl_watchdog_thread(void *arg) {
+    (void)arg;
+    int elapsed = 0;
+    int stalled = 0;
+    int dumped_windows = 0;
+    while (atomic_load(&g_wd_running)) {
+        atomic_store(&g_wd_beat, 0);
+        CFRunLoopRef main_rl = CFRunLoopGetMain();
+        if (main_rl) {
+            CFRunLoopPerformBlock(main_rl, kCFRunLoopCommonModes, ^{
+                atomic_store(&g_wd_beat, 1);
+            });
+            CFRunLoopWakeUp(main_rl);
+        }
+        sleep(2);
+        if (!atomic_load(&g_wd_running)) break;
+        elapsed += 2;
+        if (atomic_load(&g_wd_beat)) {
+            stalled = 0;
+            if (!dumped_windows && elapsed >= 10 && main_rl) {
+                dumped_windows = 1;
+                CFRunLoopPerformBlock(main_rl, kCFRunLoopCommonModes, ^{
+                    fprintf(stderr, "henge: tl: watchdog alive at %ds (windows=%d, hosted=%d)\n",
+                            elapsed, (int)hk_visible_windows().count, (int)hk_hosted_uiviews().count);
+                    dump_windows();
+                });
+                CFRunLoopWakeUp(main_rl);
+            }
+        } else {
+            stalled += 2;
+            if (stalled == 6 || stalled == 20) {
+                struct sigaction sa, prev;
+                memset(&sa, 0, sizeof sa);
+                sa.sa_handler = tl_freeze_sig_handler;
+                sigemptyset(&sa.sa_mask);
+                if (sigaction(SIGUSR2, &sa, &prev) == 0) {
+                    pthread_kill(g_wd_main_thread, SIGUSR2);
+                    usleep(200000);
+                    sigaction(SIGUSR2, &prev, NULL);
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
 int henge_tl_app_run(void) {
     if (!g_exe) return -1;
     NSString *home = tl_shared_home();
@@ -399,8 +467,13 @@ int henge_tl_app_run(void) {
             CFRelease(d);
         }
     tl_gc_install();
+    g_wd_main_thread = pthread_self();
+    atomic_store(&g_wd_running, 1);
+    pthread_t wd_tid;
+    if (pthread_create(&wd_tid, NULL, tl_watchdog_thread, NULL) == 0) pthread_detach(wd_tid);
     fprintf(stderr, "henge: tl: running the app's main on the main thread\n");
     int rc = tl_run_main(g_exe, argc, argv, envp);
+    atomic_store(&g_wd_running, 0);
     fprintf(stderr, "henge: tl: the app's main returned %d\n", rc);
     return rc;
 }

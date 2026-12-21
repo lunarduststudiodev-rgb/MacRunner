@@ -46,11 +46,67 @@ jobs:
           HUSK: ${{ github.workspace }}/Husk
         run: ./ios/scripts/fetch_deps.sh
 
+      - name: Stamp build number
+        working-directory: MacRunner
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.0.${{ github.run_number }}" ios/MacRunner/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" ios/MacRunner/Info.plist
+
       - name: Build MacRunner IPA
         working-directory: MacRunner
         env:
           MACRUNNER_IPA_OUT: ${{ github.workspace }}/MacRunner.ipa
         run: ./ios/scripts/package_ipa.sh
+
+      - name: Generate SideStore source.json
+        working-directory: MacRunner
+        run: |
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' ios/MacRunner/Info.plist)"
+          BUILD_NUM="${{ github.run_number }}"
+          IPA_SIZE="$(stat -f%z "${{ github.workspace }}/MacRunner.ipa")"
+          BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          SHORT_SHA="$(echo "${{ github.sha }}" | cut -c1-7)"
+          REPO="${{ github.repository }}"
+          cat > "${{ github.workspace }}/source.json" <<EOF
+          {
+            "name": "MacRunner",
+            "identifier": "com.lunardust.macrunner.source",
+            "sourceURL": "https://github.com/${REPO}/releases/download/latest/source.json",
+            "apps": [
+              {
+                "name": "MacRunner",
+                "bundleIdentifier": "com.lunardust.macrunner",
+                "developerName": "lunarduststudiodev-rgb",
+                "subtitle": "Native ARM64 macOS App Runner for iPadOS & iOS",
+                "localizedDescription": "Run native ARM64 macOS .app bundles and CLI tools directly on iPadOS and iOS with Metal, CoreAudio, WebKit, and AppKit translation.",
+                "tintColor": "#0A84FF",
+                "category": "utilities",
+                "versions": [
+                  {
+                    "version": "${VERSION}",
+                    "buildVersion": "${BUILD_NUM}",
+                    "date": "${BUILD_DATE}",
+                    "localizedDescription": "MacRunner ${VERSION} (build ${BUILD_NUM}, commit ${SHORT_SHA}).",
+                    "downloadURL": "https://github.com/${REPO}/releases/download/latest/MacRunner.ipa",
+                    "size": ${IPA_SIZE}
+                  }
+                ],
+                "appPermissions": {
+                  "entitlements": [
+                    "com.apple.developer.kernel.increased-memory-limit",
+                    "com.apple.developer.kernel.extended-virtual-addressing",
+                    "get-task-allow"
+                  ],
+                  "privacy": {
+                    "NSLocalNetworkUsageDescription": "MacRunner needs Local Network access to pair with this device and enable computer-free JIT acceleration."
+                  }
+                },
+                "iconURL": "https://raw.githubusercontent.com/${REPO}/main/ios/MacRunner/AppIcon.icon/Assets/l0.png"
+              }
+            ],
+            "news": []
+          }
+          EOF
 
       - name: Upload MacRunner IPA
         uses: actions/upload-artifact@v4
@@ -59,13 +115,13 @@ jobs:
           path: MacRunner.ipa
           if-no-files-found: error
 
-      - name: Publish direct IPA to latest release
+      - name: Publish direct IPA and SideStore source to latest release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete latest -R "${{ github.repository }}" -y --cleanup-tag || true
-          gh release create latest "${{ github.workspace }}/MacRunner.ipa" \
+          gh release create latest "${{ github.workspace }}/MacRunner.ipa" "${{ github.workspace }}/source.json" \
             -R "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "MacRunner (Latest)" \
-            --notes "Direct MacRunner.ipa download from commit \`${{ github.sha }}\`."
+            --notes "Direct MacRunner.ipa and SideStore source.json from commit \`${{ github.sha }}\` (build ${{ github.run_number }})."

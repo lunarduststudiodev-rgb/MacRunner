@@ -22,20 +22,65 @@ struct JITSetupFlow: View {
 
     var body: some View {
         let _ = interfaceLocale
-        NavigationStack(path: $path) {
-            choose
-                .hengeDestination(for: Step.self) { step in
-                    switch step {
-                    case .pairOnDevice: pairOnDevice
-                    case .importFile: importFile
-                    case .connect: connect
-                    case .enable: enable
-                    case .stikDebug: stikDebug
-                    case .trollStore: trollStore
-                    case .jailbreak: jailbreak
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                if !path.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            _ = path.popLast()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(L10n.text("Back"))
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Theme.accentSoft, in: Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
+                Text(L10n.text("JIT Acceleration"))
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(Theme.text)
+                Spacer()
+                Button {
+                    close()
+                } label: {
+                    Text(L10n.text("Done"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Theme.accentSoft, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(Theme.backdrop)
+
+            Divider()
+
+            Group {
+                switch path.last {
+                case nil: choose
+                case .pairOnDevice: pairOnDevice
+                case .importFile: importFile
+                case .connect: connect
+                case .enable: enable
+                case .stikDebug: stikDebug
+                case .trollStore: trollStore
+                case .jailbreak: jailbreak
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.backdrop)
         .tint(Theme.accent)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .data]) { result in
             switch result {
@@ -435,12 +480,6 @@ struct JITSetupFlow: View {
             VStack(spacing: 12) { actions() }
                 .padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 16)
                 .background(Theme.backdrop)
-        }
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button(L10n.text("Close")) { close() }
-            }
         }
     }
 

@@ -1640,8 +1640,13 @@ static CGFloat screen_scale(void) {
     return d ? [self initWithData:d] : nil;
 }
 - (instancetype)initWithContentsOfURL:(NSURL *)url { return [self initWithContentsOfFile:url.path]; }
-- (instancetype)initByReferencingFile:(NSString *)path { return [self initWithContentsOfFile:path]; }
-- (instancetype)initByReferencingURL:(NSURL *)url { return [self initWithContentsOfFile:url.path]; }
+- (instancetype)initByReferencingFile:(NSString *)path {
+    NSData *d = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (d) return [self initWithData:d];
+    /* macOS initByReferencingFile: is lazy and returns a valid NSImage even if the file is missing (e.g. winit HIServices cursors). */
+    return path.length ? [self initWithSize:NSMakeSize(16, 16)] : nil;
+}
+- (instancetype)initByReferencingURL:(NSURL *)url { return [self initByReferencingFile:url.path]; }
 - (instancetype)initWithImageRep:(NSImageRep *)rep {
     if (!(self = [self init])) return nil;
     if (rep) {

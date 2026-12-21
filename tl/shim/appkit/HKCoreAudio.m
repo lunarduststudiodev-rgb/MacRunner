@@ -468,3 +468,91 @@ HK_CA_FN(OSStatus, AudioHardwareGetPropertyInfo, (HKAudioObjectPropertySelector 
     if (outWritable) *outWritable = false;
     return outSize ? hk_ca_AudioObjectGetPropertyDataSize(kHKAudioObjectSystemObject, &addr, 0, NULL, outSize) : kHKAudioHardwareNoError;
 }
+
+/* macOS apps (Blender/audaspace, SDL, DAWs) look up kAudioUnitSubType_DefaultOutput ('def '),
+   kAudioUnitSubType_HALOutput ('ahal'), or kAudioUnitSubType_SystemOutput ('sys '). iOS only
+   provides kAudioUnitSubType_RemoteIO ('rioc'), so map macOS output subtypes to RemoteIO. */
+AudioComponent hk_audio_component_find_next(AudioComponent inComponent, const AudioComponentDescription *inDesc) {
+#if TARGET_OS_IPHONE
+    if (inDesc && inDesc->componentType == kAudioUnitType_Output) {
+        OSType sub = inDesc->componentSubType;
+        if (sub == 'def ' || sub == 'ahal' || sub == 'sys ') {
+            AudioComponentDescription mapped = *inDesc;
+            mapped.componentSubType = kAudioUnitSubType_RemoteIO;
+            return AudioComponentFindNext(inComponent, &mapped);
+        }
+    }
+#endif
+    return AudioComponentFindNext(inComponent, inDesc);
+}
+
+/* macOS apps set/query HAL-only properties (kAudioDevicePropertyBufferFrameSize 'fsiz',
+   kAudioOutputUnitProperty_CurrentDevice = 2000, kAudioDevicePropertyNominalSampleRate 'nsrt')
+   on DefaultOutput/HALOutput AudioUnits. iOS RemoteIO returns kAudioUnitErr_InvalidProperty for
+   these; accept/answer them cleanly so Blender (audaspace) and other CoreAudio apps proceed. */
+OSStatus hk_audio_unit_set_property(AudioUnit inUnit, AudioUnitPropertyID inID, AudioUnitScope inScope,
+                                    AudioUnitElement inElement, const void *inData, UInt32 inDataSize) {
+    OSStatus st = AudioUnitSetProperty(inUnit, inID, inScope, inElement, inData, inDataSize);
+#if TARGET_OS_IPHONE
+    if (st != noErr) {
+        if (inID == 'fsiz') {
+            if (inData && inDataSize >= sizeof(UInt32)) {
+                UInt32 maxFrames = *(const UInt32 *)inData;
+                if (maxFrames > 0) {
+                    (void)AudioUnitSetProperty(inUnit, kAudioUnitProperty_MaximumFramesPerSlice,
+                                               kAudioUnitScope_Global, 0, &maxFrames, sizeof(maxFrames));
+                }
+            }
+            return noErr;
+        }
+        if (inID == 2000 /* kAudioOutputUnitProperty_CurrentDevice */ || inID == 'nsrt') {
+            return noErr;
+        }
+    }
+#endif
+    return st;
+}
+
+OSStatus hk_audio_unit_get_property(AudioUnit inUnit, AudioUnitPropertyID inID, AudioUnitScope inScope,
+                                    AudioUnitElement inElement, void *outData, UInt32 *ioDataSize) {
+    OSStatus st = AudioUnitGetProperty(inUnit, inID, inScope, inElement, outData, ioDataSize);
+#if TARGET_OS_IPHONE
+    if (st != noErr && outData && ioDataSize) {
+        if (inID == 'fsiz' && *ioDataSize >= sizeof(UInt32)) {
+            *(UInt32 *)outData = 512;
+            *ioDataSize = sizeof(UInt32);
+            return noErr;
+        }
+        if (inID == 2000 /* kAudioOutputUnitProperty_CurrentDevice */ && *ioDataSize >= sizeof(UInt32)) {
+            *(UInt32 *)outData = kHKDefaultOutputDeviceID;
+            *ioDataSize = sizeof(UInt32);
+            return noErr;
+        }
+        if (inID == 'nsrt' && *ioDataSize >= sizeof(Float64)) {
+            *(Float64 *)outData = 48000.0;
+            *ioDataSize = sizeof(Float64);
+            return noErr;
+        }
+    }
+#endif
+    return st;
+}
+
+/* macOS CoreAudio Clock (AudioToolbox/CoreAudioClock.h, absent on iOS): provide a safe non-null handle. */
+static int g_ca_clock_dummy = 1;
+HK_CA_FN(OSStatus, CAClockNew, (UInt32 inReservedFlags, void **outCAClock)) {
+    (void)inReservedFlags;
+    if (outCAClock) *outCAClock = &g_ca_clock_dummy;
+    return noErr;
+}
+HK_CA_FN(OSStatus, CAClockSetProperty, (void *inCAClock, UInt32 inPropertyID, UInt32 inPropertyDataSize, const void *inPropertyData)) {
+    (void)inCAClock; (void)inPropertyID; (void)inPropertyDataSize; (void)inPropertyData;
+    return noErr;
+}
+HK_CA_FN(OSStatus, CAClockDispose, (void *inCAClock)) {
+    (void)inCAClock;
+    return noErr;
+}
+
+
+

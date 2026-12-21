@@ -9,29 +9,119 @@
 void tl_log_line(const char *fmt, ...); /* tl_loader.c */
 
 static id answer_nil(id self, SEL _cmd, ...) { return nil; }
+static id answer_self(id self, SEL _cmd, ...) { return self; }
+static id answer_empty_array(id self, SEL _cmd, ...) { return @[]; }
+static id answer_empty_string(id self, SEL _cmd, ...) { return @""; }
+
+static pthread_mutex_t g_singletons_lock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, id> *g_singletons;
+
+static id answer_singleton(id self, SEL _cmd, ...) {
+    Class cls = (Class)self;
+    NSString *key = [NSString stringWithUTF8String:class_getName(cls)];
+    pthread_mutex_lock(&g_singletons_lock);
+    if (!g_singletons) g_singletons = [NSMutableDictionary new];
+    id inst = g_singletons[key];
+    if (!inst) {
+        inst = [[cls alloc] init];
+        if (inst) g_singletons[key] = inst;
+    }
+    pthread_mutex_unlock(&g_singletons_lock);
+    return inst;
+}
+
+static BOOL is_init_selector(const char *s) {
+    if (!s || strncmp(s, "init", 4) != 0) return NO;
+    return s[4] == '\0' || s[4] == ':' || (s[4] >= 'A' && s[4] <= 'Z');
+}
+
+static BOOL is_factory_selector(const char *s) {
+    if (!s) return NO;
+    if (!strcmp(s, "new")) return YES;
+    static const char *const prefixes[] = {
+        "shared", "default", "current", "standard", "main", "system", "general", NULL
+    };
+    for (int i = 0; prefixes[i]; i++) {
+        size_t n = strlen(prefixes[i]);
+        if (!strncmp(s, prefixes[i], n) && (s[n] == '\0' || s[n] == ':' || (s[n] >= 'A' && s[n] <= 'Z')))
+            return YES;
+    }
+    return NO;
+}
+
+static BOOL is_array_selector(const char *s) {
+    if (!s || strchr(s, ':')) return NO;
+    if (!strncmp(s, "all", 3) && s[3] >= 'A' && s[3] <= 'Z') return YES;
+    if (!strncmp(s, "available", 9) && s[9] >= 'A' && s[9] <= 'Z') return YES;
+    static const char *const exact[] = {
+        "windows", "screens", "devices", "displays", "items", "elements", "children",
+        "subviews", "sublayers", "cameras", "printers", "fonts", "families", "types",
+        "urls", "paths", "names", "addresses", NULL
+    };
+    for (int i = 0; exact[i]; i++)
+        if (!strcmp(s, exact[i])) return YES;
+    return NO;
+}
+
+static BOOL is_string_selector(const char *s) {
+    if (!s || strchr(s, ':')) return NO;
+    static const char *const exact[] = {
+        "name", "title", "identifier", "localizedName", "localizedDescription",
+        "stringValue", "bundleIdentifier", "displayName", NULL
+    };
+    for (int i = 0; exact[i]; i++)
+        if (!strcmp(s, exact[i])) return YES;
+    return NO;
+}
 
 static pthread_mutex_t g_said_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableSet *g_said;
 
-static void say_once(Class cls, SEL sel, BOOL meta) {
+extern void tl_gap_record(const char *kind, const char *detail);
+
+static void say_once(Class cls, SEL sel, BOOL meta, const char *behavior) {
     pthread_mutex_lock(&g_said_lock);
     if (!g_said) g_said = [NSMutableSet new];
     NSString *key = [NSString stringWithFormat:@"%c[%s %s]", meta ? '+' : '-', class_getName(cls), sel_getName(sel)];
     BOOL fresh = ![g_said containsObject:key];
     if (fresh) [g_said addObject:key];
     pthread_mutex_unlock(&g_said_lock);
-    if (fresh) tl_log_line("missing class answers nil: %s", key.UTF8String);
+    if (fresh) {
+        tl_gap_record("missing_cls", key.UTF8String);
+        tl_log_line("missing class answers %s: %s", behavior, key.UTF8String);
+    }
 }
 
 static BOOL resolve_instance(id self, SEL _cmd, SEL sel) {
-    say_once((Class)self, sel, NO);
-    class_addMethod((Class)self, sel, (IMP)answer_nil, "@@:");
+    const char *name = sel_getName(sel);
+    if (is_init_selector(name)) {
+        say_once((Class)self, sel, NO, "self");
+        class_addMethod((Class)self, sel, (IMP)answer_self, "@@:");
+    } else if (is_array_selector(name)) {
+        say_once((Class)self, sel, NO, "@[]");
+        class_addMethod((Class)self, sel, (IMP)answer_empty_array, "@@:");
+    } else if (is_string_selector(name)) {
+        say_once((Class)self, sel, NO, "@\"\"");
+        class_addMethod((Class)self, sel, (IMP)answer_empty_string, "@@:");
+    } else {
+        say_once((Class)self, sel, NO, "nil");
+        class_addMethod((Class)self, sel, (IMP)answer_nil, "@@:");
+    }
     return YES;
 }
 
 static BOOL resolve_class(id self, SEL _cmd, SEL sel) {
-    say_once((Class)self, sel, YES);
-    class_addMethod(object_getClass(self), sel, (IMP)answer_nil, "@@:");
+    const char *name = sel_getName(sel);
+    if (is_factory_selector(name)) {
+        say_once((Class)self, sel, YES, "singleton");
+        class_addMethod(object_getClass(self), sel, (IMP)answer_singleton, "@@:");
+    } else if (is_array_selector(name)) {
+        say_once((Class)self, sel, YES, "@[]");
+        class_addMethod(object_getClass(self), sel, (IMP)answer_empty_array, "@@:");
+    } else {
+        say_once((Class)self, sel, YES, "nil");
+        class_addMethod(object_getClass(self), sel, (IMP)answer_nil, "@@:");
+    }
     return YES;
 }
 
@@ -52,7 +142,9 @@ static Class stand_in_class(const char *name) {
    iOS should only make a feature quiet): the system's prefixes only. */
 Class tl_missing_class_by_name(const char *name) {
     static const char *const prefixes[] = {"SC", "NS", "AV", "CA", "MTK", "AS", "UN", "SK", "GC", "CL", "MK", "PK", "WK",
-                                           "QL", "IK", "PDF", "SF", "LA", "CN", "EK", "MP", "SM", NULL};
+                                           "QL", "IK", "PDF", "SF", "LA", "CN", "EK", "MP", "SM", "IO", "CG", "CF", "OS",
+                                           "CW", "DA", "AX", "CB", "VN", "ML", "CI", "MD", "CS", "AU", "CM", "AB", "SB",
+                                           "NE", "NF", "UT", NULL};
     if (!name) return Nil;
     for (int i = 0; prefixes[i]; i++)
         if (!strncmp(name, prefixes[i], strlen(prefixes[i])) && name[strlen(prefixes[i])] >= 'A' && name[strlen(prefixes[i])] <= 'Z') {
