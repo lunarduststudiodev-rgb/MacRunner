@@ -4469,11 +4469,20 @@ static int g_room_nspare;
 static pthread_mutex_t g_room_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int room_held(uint8_t *at, size_t len) {
-    for (int i = 0; i < g_host->high_rooms; i++) {
-        uint8_t *lo = g_host->high_room[i], *hi = lo + g_host->high_room_bytes[i];
-        if (at >= lo && at + len <= hi) return 1;
+    uint8_t *cur = at, *end = at + len;
+    while (cur < end) {
+        int advanced = 0;
+        for (int i = 0; i < g_host->high_rooms; i++) {
+            uint8_t *lo = g_host->high_room[i], *hi = lo + g_host->high_room_bytes[i];
+            if (cur >= lo && cur < hi) {
+                cur = hi;
+                advanced = 1;
+                break;
+            }
+        }
+        if (!advanced) return 0;
     }
-    return 0;
+    return 1;
 }
 static int room_unused(uint8_t *at, size_t len) {
     for (int i = 0; i < g_room_nused; i++)
