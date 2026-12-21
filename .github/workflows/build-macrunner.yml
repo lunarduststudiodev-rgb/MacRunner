@@ -49,6 +49,7 @@ jobs:
       - name: Stamp build number
         working-directory: MacRunner
         run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.0.${{ github.run_number }}" ios/MacRunner/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" ios/MacRunner/Info.plist
 
       - name: Build MacRunner IPA
