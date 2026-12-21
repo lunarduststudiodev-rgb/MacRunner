@@ -1184,6 +1184,33 @@ static BOOL is_mouse(NSEventType t) {
 - (void)miniaturize:(id)sender {}
 - (void)deminiaturize:(id)sender {}
 - (void)zoom:(id)sender {}
+- (void)performMiniaturize:(id)sender { [self miniaturize:sender]; }
+- (void)performZoom:(id)sender { [self zoom:sender]; }
+- (void)setRestorable:(BOOL)flag { (void)flag; }
+- (NSInteger)tabbingMode { return [objc_getAssociatedObject(self, _cmd) integerValue]; }
+- (void)setTabbingMode:(NSInteger)mode { objc_setAssociatedObject(self, @selector(tabbingMode), @(mode), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSString *)tabbingIdentifier { return objc_getAssociatedObject(self, _cmd) ?: @""; }
+- (void)setTabbingIdentifier:(NSString *)ident { objc_setAssociatedObject(self, @selector(tabbingIdentifier), [ident copy], OBJC_ASSOCIATION_COPY_NONATOMIC); }
+- (NSUInteger)sharingType { NSNumber *n = objc_getAssociatedObject(self, _cmd); return n ? n.unsignedIntegerValue : 1; }
+- (void)setSharingType:(NSUInteger)type { objc_setAssociatedObject(self, @selector(sharingType), @(type), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSInteger)animationBehavior { return [objc_getAssociatedObject(self, _cmd) integerValue]; }
+- (void)setAnimationBehavior:(NSInteger)behavior { objc_setAssociatedObject(self, @selector(animationBehavior), @(behavior), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSInteger)toolbarStyle { return [objc_getAssociatedObject(self, _cmd) integerValue]; }
+- (void)setToolbarStyle:(NSInteger)style { objc_setAssociatedObject(self, @selector(toolbarStyle), @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSInteger)titlebarSeparatorStyle { return [objc_getAssociatedObject(self, _cmd) integerValue]; }
+- (void)setTitlebarSeparatorStyle:(NSInteger)style { objc_setAssociatedObject(self, @selector(titlebarSeparatorStyle), @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (BOOL)hidesOnDeactivate { return [objc_getAssociatedObject(self, _cmd) boolValue]; }
+- (void)setHidesOnDeactivate:(BOOL)flag { objc_setAssociatedObject(self, @selector(hidesOnDeactivate), @(flag), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (BOOL)canHide { NSNumber *n = objc_getAssociatedObject(self, _cmd); return n ? n.boolValue : YES; }
+- (void)setCanHide:(BOOL)flag { objc_setAssociatedObject(self, @selector(canHide), @(flag), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (BOOL)allowsConcurrentViewDrawing { NSNumber *n = objc_getAssociatedObject(self, _cmd); return n ? n.boolValue : YES; }
+- (void)setAllowsConcurrentViewDrawing:(BOOL)flag { objc_setAssociatedObject(self, @selector(allowsConcurrentViewDrawing), @(flag), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSSize)contentAspectRatio { NSValue *v = objc_getAssociatedObject(self, _cmd); NSSize s = CGSizeZero; if (v) [v getValue:&s size:sizeof s]; return s; }
+- (void)setContentAspectRatio:(NSSize)ratio { objc_setAssociatedObject(self, @selector(contentAspectRatio), [NSValue valueWithBytes:&ratio objCType:@encode(NSSize)], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSSize)resizeIncrements { NSValue *v = objc_getAssociatedObject(self, _cmd); NSSize s = CGSizeMake(1, 1); if (v) [v getValue:&s size:sizeof s]; return s; }
+- (void)setResizeIncrements:(NSSize)inc { objc_setAssociatedObject(self, @selector(resizeIncrements), [NSValue valueWithBytes:&inc objCType:@encode(NSSize)], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSSize)contentResizeIncrements { NSValue *v = objc_getAssociatedObject(self, _cmd); NSSize s = CGSizeMake(1, 1); if (v) [v getValue:&s size:sizeof s]; return s; }
+- (void)setContentResizeIncrements:(NSSize)inc { objc_setAssociatedObject(self, @selector(contentResizeIncrements), [NSValue valueWithBytes:&inc objCType:@encode(NSSize)], OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
 - (void)setTitleWithRepresentedFilename:(NSString *)f { self.title = f.lastPathComponent; }
 - (void)disableCursorRects {}
 - (void)enableCursorRects {}

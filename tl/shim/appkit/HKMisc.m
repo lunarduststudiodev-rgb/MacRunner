@@ -3067,6 +3067,65 @@ static BOOL g_customize_touch_bar_item;
 - (NSString *)address { return _addr ?: @"127.0.0.1"; }
 - (NSArray<NSString *> *)addresses { return @[ self.address ]; }
 @end
+
+/* Bridge macOS-only WKWebView / WKPreferences methods onto iOS's native WebKit
+ * classes dynamically (no hard WebKit link dependency) so Tauri/wry and other
+ * WebView-based Mac apps never throw unrecognized selector or KVC exceptions. */
+static char kHKWKMagKey, kHKWKAllowMagKey, kHKWKZoomKey;
+static CGFloat hk_wk_magnification(id self, SEL _cmd) {
+    NSNumber *n = objc_getAssociatedObject(self, &kHKWKMagKey);
+    return n ? (CGFloat)n.doubleValue : 1.0;
+}
+static void hk_wk_setMagnification(id self, SEL _cmd, CGFloat v) {
+    objc_setAssociatedObject(self, &kHKWKMagKey, @(v), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static BOOL hk_wk_allowsMagnification(id self, SEL _cmd) {
+    return [objc_getAssociatedObject(self, &kHKWKAllowMagKey) boolValue];
+}
+static void hk_wk_setAllowsMagnification(id self, SEL _cmd, BOOL v) {
+    objc_setAssociatedObject(self, &kHKWKAllowMagKey, @(v), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static CGFloat hk_wk_pageZoom(id self, SEL _cmd) {
+    NSNumber *n = objc_getAssociatedObject(self, &kHKWKZoomKey);
+    return n ? (CGFloat)n.doubleValue : 1.0;
+}
+static void hk_wk_setPageZoom(id self, SEL _cmd, CGFloat v) {
+    objc_setAssociatedObject(self, &kHKWKZoomKey, @(v), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static BOOL hk_wk_drawsBackground(id self, SEL _cmd) {
+    return [(UIView *)self isOpaque];
+}
+static void hk_wk_setDrawsBackground(id self, SEL _cmd, BOOL v) {
+    UIView *view = (UIView *)self;
+    view.opaque = v;
+    if (!v) view.backgroundColor = [UIColor clearColor];
+}
+static void hk_wkprefs_setUndefinedKey(id self, SEL _cmd, id val, NSString *key) {
+    (void)self; (void)val; (void)key;
+}
+static id hk_wkprefs_undefinedKey(id self, SEL _cmd, NSString *key) {
+    (void)self; (void)key;
+    return @NO;
+}
+
+__attribute__((constructor)) static void hk_install_webkit_compat(void) {
+    Class wk = objc_getClass("WKWebView");
+    if (wk) {
+        class_addMethod(wk, sel_registerName("magnification"), (IMP)hk_wk_magnification, "d@:");
+        class_addMethod(wk, sel_registerName("setMagnification:"), (IMP)hk_wk_setMagnification, "v@:d");
+        class_addMethod(wk, sel_registerName("allowsMagnification"), (IMP)hk_wk_allowsMagnification, "B@:");
+        class_addMethod(wk, sel_registerName("setAllowsMagnification:"), (IMP)hk_wk_setAllowsMagnification, "v@:B");
+        class_addMethod(wk, sel_registerName("pageZoom"), (IMP)hk_wk_pageZoom, "d@:");
+        class_addMethod(wk, sel_registerName("setPageZoom:"), (IMP)hk_wk_setPageZoom, "v@:d");
+        class_addMethod(wk, sel_registerName("drawsBackground"), (IMP)hk_wk_drawsBackground, "B@:");
+        class_addMethod(wk, sel_registerName("setDrawsBackground:"), (IMP)hk_wk_setDrawsBackground, "v@:B");
+    }
+    Class prefs = objc_getClass("WKPreferences");
+    if (prefs) {
+        class_addMethod(prefs, @selector(setValue:forUndefinedKey:), (IMP)hk_wkprefs_setUndefinedKey, "v@:@@");
+        class_addMethod(prefs, @selector(valueForUndefinedKey:), (IMP)hk_wkprefs_undefinedKey, "@@:@");
+    }
+}
 #endif
 
 

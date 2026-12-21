@@ -7,3 +7,4 @@ int henge_vm_state(void);
 int henge_vm_snapshot(uint32_t *out, int width, int height);
 uint64_t henge_available_memory(void);
 int henge_vm_can_no_footprint(void);
+void tl_gap_dump_fd(int fd);

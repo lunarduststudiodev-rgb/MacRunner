@@ -262,12 +262,14 @@ enum HengeLog {
                 // ALWAYS preserves the crash and backtrace on the next launch.
                 if HengeLog.pipeWriteFD >= 0 {
                     _ = write(HengeLog.pipeWriteFD, dst, pos)
+                    tl_gap_dump_fd(HengeLog.pipeWriteFD)
                     backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.pipeWriteFD)
                     fsync(HengeLog.pipeWriteFD)
                 }
 
                 if HengeLog.rawLogFD >= 0 {
                     _ = write(HengeLog.rawLogFD, dst, pos)
+                    tl_gap_dump_fd(HengeLog.rawLogFD)
                     backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.rawLogFD)
                     fsync(HengeLog.rawLogFD)
                 }
@@ -282,8 +284,12 @@ enum HengeLog {
         NSSetUncaughtExceptionHandler { ex in
             let line = "[crash] uncaught exception: \(ex.name.rawValue) -- \(ex.reason ?? "")\n\(ex.callStackSymbols.prefix(20).joined(separator: "\n"))\n"
             if HengeLog.pipeWriteFD >= 0 {
+                tl_gap_dump_fd(HengeLog.pipeWriteFD)
                 line.withCString { p in _ = write(HengeLog.pipeWriteFD, p, strlen(p)) }
                 fsync(HengeLog.pipeWriteFD)
+            }
+            if HengeLog.rawLogFD >= 0 {
+                tl_gap_dump_fd(HengeLog.rawLogFD)
             }
             HengeLog.log("crash", "uncaught exception: \(ex.name.rawValue) -- \(ex.reason ?? "")")
             HengeLog.log("crash", ex.callStackSymbols.prefix(20).joined(separator: " | "))

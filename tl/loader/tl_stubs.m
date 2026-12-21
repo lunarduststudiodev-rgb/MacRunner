@@ -10,6 +10,8 @@ void tl_log_line(const char *fmt, ...); /* tl_loader.c */
 
 static id answer_nil(id self, SEL _cmd, ...) { return nil; }
 static id answer_self(id self, SEL _cmd, ...) { return self; }
+static id answer_empty_array(id self, SEL _cmd, ...) { return @[]; }
+static id answer_empty_string(id self, SEL _cmd, ...) { return @""; }
 
 static pthread_mutex_t g_singletons_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, id> *g_singletons;
@@ -47,8 +49,35 @@ static BOOL is_factory_selector(const char *s) {
     return NO;
 }
 
+static BOOL is_array_selector(const char *s) {
+    if (!s || strchr(s, ':')) return NO;
+    if (!strncmp(s, "all", 3) && s[3] >= 'A' && s[3] <= 'Z') return YES;
+    if (!strncmp(s, "available", 9) && s[9] >= 'A' && s[9] <= 'Z') return YES;
+    static const char *const exact[] = {
+        "windows", "screens", "devices", "displays", "items", "elements", "children",
+        "subviews", "sublayers", "cameras", "printers", "fonts", "families", "types",
+        "urls", "paths", "names", "addresses", NULL
+    };
+    for (int i = 0; exact[i]; i++)
+        if (!strcmp(s, exact[i])) return YES;
+    return NO;
+}
+
+static BOOL is_string_selector(const char *s) {
+    if (!s || strchr(s, ':')) return NO;
+    static const char *const exact[] = {
+        "name", "title", "identifier", "localizedName", "localizedDescription",
+        "stringValue", "bundleIdentifier", "displayName", NULL
+    };
+    for (int i = 0; exact[i]; i++)
+        if (!strcmp(s, exact[i])) return YES;
+    return NO;
+}
+
 static pthread_mutex_t g_said_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableSet *g_said;
+
+extern void tl_gap_record(const char *kind, const char *detail);
 
 static void say_once(Class cls, SEL sel, BOOL meta, const char *behavior) {
     pthread_mutex_lock(&g_said_lock);
@@ -57,7 +86,10 @@ static void say_once(Class cls, SEL sel, BOOL meta, const char *behavior) {
     BOOL fresh = ![g_said containsObject:key];
     if (fresh) [g_said addObject:key];
     pthread_mutex_unlock(&g_said_lock);
-    if (fresh) tl_log_line("missing class answers %s: %s", behavior, key.UTF8String);
+    if (fresh) {
+        tl_gap_record("missing_cls", key.UTF8String);
+        tl_log_line("missing class answers %s: %s", behavior, key.UTF8String);
+    }
 }
 
 static BOOL resolve_instance(id self, SEL _cmd, SEL sel) {
@@ -65,6 +97,12 @@ static BOOL resolve_instance(id self, SEL _cmd, SEL sel) {
     if (is_init_selector(name)) {
         say_once((Class)self, sel, NO, "self");
         class_addMethod((Class)self, sel, (IMP)answer_self, "@@:");
+    } else if (is_array_selector(name)) {
+        say_once((Class)self, sel, NO, "@[]");
+        class_addMethod((Class)self, sel, (IMP)answer_empty_array, "@@:");
+    } else if (is_string_selector(name)) {
+        say_once((Class)self, sel, NO, "@\"\"");
+        class_addMethod((Class)self, sel, (IMP)answer_empty_string, "@@:");
     } else {
         say_once((Class)self, sel, NO, "nil");
         class_addMethod((Class)self, sel, (IMP)answer_nil, "@@:");
@@ -77,6 +115,9 @@ static BOOL resolve_class(id self, SEL _cmd, SEL sel) {
     if (is_factory_selector(name)) {
         say_once((Class)self, sel, YES, "singleton");
         class_addMethod(object_getClass(self), sel, (IMP)answer_singleton, "@@:");
+    } else if (is_array_selector(name)) {
+        say_once((Class)self, sel, YES, "@[]");
+        class_addMethod(object_getClass(self), sel, (IMP)answer_empty_array, "@@:");
     } else {
         say_once((Class)self, sel, YES, "nil");
         class_addMethod(object_getClass(self), sel, (IMP)answer_nil, "@@:");

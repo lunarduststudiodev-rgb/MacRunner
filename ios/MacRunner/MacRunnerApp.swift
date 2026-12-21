@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import AVFAudio
+import Darwin
 
 final class MacRunnerSceneDelegate: NSObject, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
@@ -50,6 +51,17 @@ struct MacRunnerApp: App {
 
     init() {
         HengeLog.start()
+        var rl = rlimit()
+        if getrlimit(RLIMIT_NOFILE, &rl) == 0 {
+            let target: rlim_t = 4096
+            let desired = rl.rlim_max == RLIM_INFINITY ? target : min(target, rl.rlim_max)
+            if rl.rlim_cur < desired {
+                var updated = rlimit(rlim_cur: desired, rlim_max: rl.rlim_max)
+                if setrlimit(RLIMIT_NOFILE, &updated) == 0 {
+                    HengeLog.log("app", "raised RLIMIT_NOFILE \(rl.rlim_cur) -> \(desired)")
+                }
+            }
+        }
         HengeLog.logFootprint("app-launch")
         JITBootstrap.noteLaunchState()
         HengeLog.log("app", "increased memory limit: \(Entitlements.increasedMemory ? "yes" : "no"); extended addressing: \(Entitlements.extendedAddressing ? "yes" : "no"); limit \(Entitlements.memoryLimitAtLaunch >> 20) MB")

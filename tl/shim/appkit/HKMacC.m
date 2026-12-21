@@ -1544,7 +1544,33 @@ HK_FN(CFRunLoopSourceRef, SCDynamicStoreCreateRunLoopSource, (CFAllocatorRef all
     return CFRunLoopSourceCreate(allocator, order, &ctx);
 }
 HK_FN(Boolean, SCDynamicStoreSetNotificationKeys, (void *store, CFArrayRef keys, CFArrayRef patterns)) { return store != NULL; }
+HK_FN(Boolean, SCDynamicStoreSetDispatchQueue, (void *store, dispatch_queue_t queue)) { return store != NULL; }
+HK_FN(CFDictionaryRef, SCDynamicStoreCopyProxies, (void *store)) {
+    return CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+                              &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+}
+HK_FN(CFStringRef, SCDynamicStoreCopyComputerName, (void *store, CFStringEncoding *nameEncoding)) {
+    if (nameEncoding) *nameEncoding = kCFStringEncodingUTF8;
+    return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("MacRunner"));
+}
+HK_FN(CFStringRef, SCDynamicStoreCopyLocalHostName, (void *store)) {
+    return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("MacRunner"));
+}
+HK_FN(CFStringRef, SCDynamicStoreCopyConsoleUser, (void *store, uid_t *uid, gid_t *gid)) {
+    if (uid) *uid = getuid();
+    if (gid) *gid = getgid();
+    return CFStringCreateCopy(kCFAllocatorDefault, CFSTR("mobile"));
+}
+HK_FN(CFArrayRef, SCDynamicStoreCopyKeyList, (void *store, CFStringRef pattern)) {
+    return CFArrayCreate(kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks);
+}
 HK_FN(int, SCError, (void)) { return 0; }
+HK_FN(const char *, SCErrorString, (int status)) { return "OK"; }
+
+CFDictionaryRef hk_cfnetwork_copy_system_proxy_settings(void) {
+    return CFDictionaryCreate(kCFAllocatorDefault, NULL, NULL, 0,
+                              &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+}
 
 /* ================================================================ CoreServices: Apple events, LaunchServices, Spotlight */
 

@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
@@ -203,10 +204,58 @@ typedef struct TlMissing {
     int called;
 } TlMissing;
 
+#define TL_GAP_RING_SIZE 32
+#define TL_GAP_ENTRY_LEN 160
+static char g_gap_ring[TL_GAP_RING_SIZE][TL_GAP_ENTRY_LEN];
+static uint32_t g_gap_seq = 0;
+static volatile int g_gap_lock = 0;
+
+void tl_gap_record(const char *kind, const char *detail) {
+    if (!kind || !detail) return;
+    char entry[TL_GAP_ENTRY_LEN];
+    snprintf(entry, sizeof entry, "[%s] %s", kind, detail);
+    while (__atomic_test_and_set(&g_gap_lock, __ATOMIC_ACQUIRE)) {}
+    uint32_t count = g_gap_seq < TL_GAP_RING_SIZE ? g_gap_seq : TL_GAP_RING_SIZE;
+    for (uint32_t i = 0; i < count; i++) {
+        if (strcmp(g_gap_ring[i], entry) == 0) {
+            __atomic_clear(&g_gap_lock, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    uint32_t slot = g_gap_seq % TL_GAP_RING_SIZE;
+    memcpy(g_gap_ring[slot], entry, sizeof entry);
+    g_gap_ring[slot][TL_GAP_ENTRY_LEN - 1] = '\0';
+    g_gap_seq++;
+    __atomic_clear(&g_gap_lock, __ATOMIC_RELEASE);
+}
+
+/* Async-signal-safe: no malloc, no stdio, no blocking locks. */
+void tl_gap_dump_fd(int fd) {
+    if (fd < 0) return;
+    uint32_t total = __atomic_load_n(&g_gap_seq, __ATOMIC_RELAXED);
+    if (total == 0) return;
+    static const char hdr[] = "--- recent compatibility gaps ---\n";
+    (void)write(fd, hdr, sizeof(hdr) - 1);
+    uint32_t count = total < TL_GAP_RING_SIZE ? total : TL_GAP_RING_SIZE;
+    uint32_t start = total >= TL_GAP_RING_SIZE ? (total % TL_GAP_RING_SIZE) : 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *s = g_gap_ring[(start + i) % TL_GAP_RING_SIZE];
+        size_t len = 0;
+        while (len < TL_GAP_ENTRY_LEN - 1 && s[len] != '\0') len++;
+        if (len > 0) {
+            (void)write(fd, "  ", 2);
+            (void)write(fd, s, len);
+            (void)write(fd, "\n", 1);
+        }
+    }
+}
+
 /* Reached through a missing symbol's stub: stops the program, or (soft_missing) returns 0, said once per symbol. */
 static uint64_t tl_missing_called(TlMissing *m) {
-    if (!__atomic_exchange_n(&m->called, 1, __ATOMIC_RELAXED))
+    if (!__atomic_exchange_n(&m->called, 1, __ATOMIC_RELAXED)) {
+        tl_gap_record("sym", m->name ? m->name : "?");
         tl_log("called a missing symbol: %s%s", m->name, g_host && g_host->soft_missing ? " (returns 0)" : "");
+    }
     if (g_host && g_host->soft_missing) return 0;
     fflush(NULL);
     abort();
@@ -3839,6 +3888,54 @@ static int builtin_output(const char *path, char *const argv[], char *out, size_
         else snprintf(out, outlen, "uid=501(mobile) gid=501(mobile)\n");
     } else if (!strcmp(tool, "/usr/bin/arch") || !strcmp(tool, "arch")) {
         snprintf(out, outlen, "arm64\n");
+    } else if (!strcmp(tool, "/usr/sbin/sysctl") || !strcmp(tool, "sysctl")) {
+        const char *key = arg;
+        int bare = 0;
+        if (!strncmp(arg, "-n ", 3)) { bare = 1; key = arg + 3; }
+        else if (!strcmp(arg, "-n") && argv && argv[1] && argv[2]) { bare = 1; key = argv[2]; }
+        if (!strcmp(key, "hw.ncpu") || !strcmp(key, "hw.logicalcpu") || !strcmp(key, "hw.physicalcpu")) {
+            snprintf(out, outlen, bare ? "4\n" : "%s: 4\n", key);
+        } else if (!strcmp(key, "hw.memsize")) {
+            uint64_t mem = 4ull * 1024ull * 1024ull * 1024ull;
+            size_t mn = sizeof mem;
+            sysctlbyname("hw.memsize", &mem, &mn, NULL, 0);
+            snprintf(out, outlen, bare ? "%llu\n" : "%s: %llu\n", key, (unsigned long long)mem);
+        } else if (!strcmp(key, "machdep.cpu.brand_string")) {
+            snprintf(out, outlen, bare ? "Apple Silicon\n" : "%s: Apple Silicon\n", key);
+        } else if (!strcmp(key, "kern.osrelease")) {
+            snprintf(out, outlen, bare ? "%s\n" : "%s: %s\n", key, release);
+        } else if (!strcmp(key, "kern.osproductversion")) {
+            snprintf(out, outlen, bare ? "%s\n" : "%s: %s\n", key, version);
+        } else if (!strcmp(key, "kern.osversion")) {
+            snprintf(out, outlen, bare ? "%s\n" : "%s: %s\n", key, build);
+        } else {
+            return -1;
+        }
+    } else if (!strcmp(tool, "/usr/bin/defaults") || !strcmp(tool, "defaults")) {
+        int is_style = (strstr(arg, "AppleInterfaceStyle") != NULL);
+        if (!is_style && argv) {
+            for (int i = 1; argv[i]; i++)
+                if (strstr(argv[i], "AppleInterfaceStyle")) { is_style = 1; break; }
+        }
+        if (is_style) snprintf(out, outlen, "Dark\n");
+        else if (outlen) out[0] = '\0';
+    } else if (!strcmp(tool, "/usr/bin/which") || !strcmp(tool, "which")) {
+        if (!strcmp(arg, "scutil") || !strcmp(arg, "sysctl")) snprintf(out, outlen, "/usr/sbin/%s\n", arg);
+        else if (!strcmp(arg, "sw_vers") || !strcmp(arg, "uname") || !strcmp(arg, "defaults") ||
+                 !strcmp(arg, "whoami") || !strcmp(arg, "id") || !strcmp(arg, "arch") ||
+                 !strcmp(arg, "env") || !strcmp(arg, "pbpaste") || !strcmp(arg, "osascript") || !strcmp(arg, "open"))
+            snprintf(out, outlen, "/usr/bin/%s\n", arg);
+        else if (!strcmp(arg, "hostname")) snprintf(out, outlen, "/bin/hostname\n");
+        else return -1;
+    } else if (!strcmp(tool, "/usr/bin/env") || !strcmp(tool, "env")) {
+        if (*arg) return -1;
+        const char *home = getenv("HOME");
+        snprintf(out, outlen, "HOME=%s\nUSER=mobile\nLANG=en_US.UTF-8\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n",
+                 home ? home : "/var/mobile");
+    } else if (!strcmp(tool, "/usr/bin/pbpaste") || !strcmp(tool, "pbpaste") ||
+               !strcmp(tool, "/usr/bin/osascript") || !strcmp(tool, "osascript") ||
+               !strcmp(tool, "/usr/bin/open") || !strcmp(tool, "open")) {
+        if (outlen) out[0] = '\0';
     } else
         return -1;
     return 0;
@@ -4134,7 +4231,7 @@ static int rt_pclose(FILE *f) {
 /* For the host's NSTask (Henge's AppKit): a tool answered here writes its output to out_fd and ends at once (0);
    a program of the app's own starts as a process inside (its pid); anything else is refused (-1). */
 pid_t tl_task_launch(const char *path, char *const argv[], int out_fd, const void *caller) {
-    char out[256];
+    char out[1024];
     int ns = ns_of(caller);
     if (!builtin_output(path, argv, out, sizeof out)) {
         if (out_fd >= 0) (void)!write(out_fd, out, strlen(out));
@@ -4146,6 +4243,7 @@ pid_t tl_task_launch(const char *path, char *const argv[], int out_fd, const voi
     if (g_host && g_host->processes_as_threads && is_guest_program(path) && wanted_process(argv) &&
         !spawn_in_process(&pid, path, ns, argv, environ))
         return pid;
+    tl_gap_record("spawn", path ? path : "?");
     tl_log("the program tried to start another process: %s (NSTask; refused, as on iOS)", path ? path : "?");
     return -1;
 }
@@ -4171,6 +4269,7 @@ static int rt_posix_spawn(pid_t *pid, const char *path, const void *fa, const vo
         int rc = builtin_tool(pid, path, fa, ns_of(__builtin_return_address(0)), argv, envp);
         if (rc >= 0) return rc;
     }
+    tl_gap_record("spawn", path ? path : "?");
     tl_log("the program tried to start another process: %s (refused, as on iOS)", path ? path : "?");
     return EPERM;
 }
@@ -4827,6 +4926,62 @@ static char *tl_case_fix_at(int dirfd, const char *path, int allow_missing_leaf)
     return tl_case_fix_path(full, allow_missing_leaf);
 }
 
+/* Synthetic read-only macOS VFS overlay for common /System/Library paths that
+   macOS apps probe directly via POSIX open/stat/access (e.g. SystemVersion.plist
+   and HIServices cursor resources). Returns a temp file path or NULL. */
+static const char *tl_vfs_ensure_file(const char *name, const void *data, size_t len, char *out, size_t outlen) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !*tmp) tmp = "/tmp";
+    int n = snprintf(out, outlen, "%s/%s", tmp, name);
+    if (n < 0 || (size_t)n >= outlen) return NULL;
+    struct stat st;
+    if (stat(out, &st) == 0 && st.st_size > 0) return out;
+    int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return NULL;
+    (void)!write(fd, data, len);
+    close(fd);
+    return out;
+}
+
+static const char *tl_vfs_fallback_path(const char *path, char *buf, size_t buflen) {
+    if (!path || strncmp(path, "/System/Library/", 16) != 0) return NULL;
+    if (!strcmp(path, "/System/Library/CoreServices/SystemVersion.plist")) {
+        static const char plist[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+            "<plist version=\"1.0\"><dict>\n"
+            "<key>ProductName</key><string>macOS</string>\n"
+            "<key>ProductVersion</key><string>15.0</string>\n"
+            "<key>ProductBuildVersion</key><string>24A335</string>\n"
+            "</dict></plist>\n";
+        return tl_vfs_ensure_file("tl-vfs-SystemVersion.plist", plist, sizeof(plist) - 1, buf, buflen);
+    }
+    if (strstr(path, "HIServices.framework") && strstr(path, "cursors/")) {
+        size_t plen = strlen(path);
+        if (plen >= 10 && !strcmp(path + plen - 10, "info.plist")) {
+            static const char info[] =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\"><dict>\n"
+                "<key>hotx</key><real>0</real><key>hoty</key><real>0</real><key>frames</key><integer>1</integer>\n"
+                "</dict></plist>\n";
+            return tl_vfs_ensure_file("tl-vfs-cursor-info.plist", info, sizeof(info) - 1, buf, buflen);
+        }
+        if (plen >= 4 && (!strcmp(path + plen - 4, ".png") || !strcmp(path + plen - 4, ".pdf"))) {
+            /* Minimal valid 1x1 transparent PNG */
+            static const unsigned char png1x1[] = {
+                0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,
+                0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x06,0x00,0x00,0x00,0x1f,0x15,0xc4,
+                0x89,0x00,0x00,0x00,0x0a,0x49,0x44,0x41,0x54,0x78,0x9c,0x63,0x00,0x01,0x00,0x00,
+                0x05,0x00,0x01,0x0d,0x0a,0x2d,0xb4,0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,
+                0x42,0x60,0x82
+            };
+            return tl_vfs_ensure_file("tl-vfs-cursor-1x1.png", png1x1, sizeof(png1x1), buf, buflen);
+        }
+    }
+    return NULL;
+}
+
 static int rt_open(const char *path, int oflag, ...) {
     mode_t mode = 0;
     if (oflag & O_CREAT) {
@@ -4843,6 +4998,14 @@ static int rt_open(const char *path, int oflag, ...) {
             r = (oflag & O_CREAT) ? open(f, oflag, mode) : open(f, oflag);
             e = errno;
             free(f);
+        }
+    }
+    if (r < 0 && e == ENOENT && !(oflag & (O_WRONLY | O_RDWR | O_CREAT))) {
+        char vbuf[PATH_MAX];
+        const char *vp = tl_vfs_fallback_path(path, vbuf, sizeof vbuf);
+        if (vp) {
+            r = open(vp, O_RDONLY);
+            e = errno;
         }
     }
     errno = e;
@@ -4882,6 +5045,14 @@ static FILE *rt_fopen(const char *path, const char *mode) {
             e = errno;
             free(f);
         }
+        if (!r && e == ENOENT && !may_create) {
+            char vbuf[PATH_MAX];
+            const char *vp = tl_vfs_fallback_path(path, vbuf, sizeof vbuf);
+            if (vp) {
+                r = fopen(vp, mode);
+                e = errno;
+            }
+        }
     }
     errno = e;
     return r;
@@ -4896,6 +5067,14 @@ static int rt_stat(const char *path, struct stat *st) {
             r = stat(f, st);
             e = errno;
             free(f);
+        }
+        if (r != 0 && e == ENOENT) {
+            char vbuf[PATH_MAX];
+            const char *vp = tl_vfs_fallback_path(path, vbuf, sizeof vbuf);
+            if (vp) {
+                r = stat(vp, st);
+                e = errno;
+            }
         }
     }
     errno = e;
@@ -4941,6 +5120,14 @@ static int rt_access(const char *path, int mode) {
             r = access(f, mode);
             e = errno;
             free(f);
+        }
+        if (r != 0 && e == ENOENT && !(mode & W_OK)) {
+            char vbuf[PATH_MAX];
+            const char *vp = tl_vfs_fallback_path(path, vbuf, sizeof vbuf);
+            if (vp) {
+                r = access(vp, mode);
+                e = errno;
+            }
         }
     }
     errno = e;
@@ -4999,10 +5186,27 @@ static int rt_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void
     return pthread_create(thread, attr, start_routine, arg);
 }
 
+static int rt_getrlimit(int resource, struct rlimit *rlp) {
+    int rc = getrlimit(resource, rlp);
+    if (rc == 0 && rlp) {
+        if (resource == RLIMIT_STACK) {
+            const rlim_t mac_stack = 8u * 1024u * 1024u;
+            if (rlp->rlim_cur < mac_stack) rlp->rlim_cur = mac_stack;
+            if (rlp->rlim_max != RLIM_INFINITY && rlp->rlim_max < mac_stack) rlp->rlim_max = mac_stack;
+        } else if (resource == RLIMIT_NOFILE) {
+            const rlim_t min_nofile = 4096u;
+            if (rlp->rlim_cur < min_nofile) rlp->rlim_cur = min_nofile;
+            if (rlp->rlim_max != RLIM_INFINITY && rlp->rlim_max < min_nofile) rlp->rlim_max = min_nofile;
+        }
+    }
+    return rc;
+}
+
 void *tl_runtime_lookup(const char *sym) {
     static const struct { const char *name; void *fn; } table[] = {
         {"_dlopen", (void *)rt_dlopen},
         {"_pthread_create", (void *)rt_pthread_create},
+        {"_getrlimit", (void *)rt_getrlimit},
         {"_mmap", (void *)rt_mmap},
         {"_mprotect", (void *)rt_mprotect},
         {"_munmap", (void *)rt_munmap},
