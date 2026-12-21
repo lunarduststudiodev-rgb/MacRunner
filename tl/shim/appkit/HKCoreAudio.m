@@ -538,4 +538,21 @@ OSStatus hk_audio_unit_get_property(AudioUnit inUnit, AudioUnitPropertyID inID, 
     return st;
 }
 
+/* macOS CoreAudio Clock (AudioToolbox/CoreAudioClock.h, absent on iOS): provide a safe non-null handle. */
+static int g_ca_clock_dummy = 1;
+HK_CA_FN(OSStatus, CAClockNew, (UInt32 inReservedFlags, void **outCAClock)) {
+    (void)inReservedFlags;
+    if (outCAClock) *outCAClock = &g_ca_clock_dummy;
+    return noErr;
+}
+HK_CA_FN(OSStatus, CAClockSetProperty, (void *inCAClock, UInt32 inPropertyID, UInt32 inPropertyDataSize, const void *inPropertyData)) {
+    (void)inCAClock; (void)inPropertyID; (void)inPropertyDataSize; (void)inPropertyData;
+    return noErr;
+}
+HK_CA_FN(OSStatus, CAClockDispose, (void *inCAClock)) {
+    (void)inCAClock;
+    return noErr;
+}
+
+
 

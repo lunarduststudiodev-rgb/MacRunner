@@ -136,6 +136,21 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
     if (wantsLayer && !_layer) (void)[self layer];
 }
 
+- (NSUInteger)allowedTouchTypes {
+    NSNumber *v = objc_getAssociatedObject(self, @selector(allowedTouchTypes));
+    return v ? v.unsignedIntegerValue : 0;
+}
+- (void)setAllowedTouchTypes:(NSUInteger)types {
+    objc_setAssociatedObject(self, @selector(allowedTouchTypes), @(types), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+- (BOOL)acceptsTouchEvents {
+    NSNumber *v = objc_getAssociatedObject(self, @selector(acceptsTouchEvents));
+    return v ? v.boolValue : NO;
+}
+- (void)setAcceptsTouchEvents:(BOOL)accepts {
+    objc_setAssociatedObject(self, @selector(acceptsTouchEvents), @(accepts), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 - (CALayer *)makeBackingLayer { return [CALayer layer]; }
 
 - (CALayer *)layer {
