@@ -486,3 +486,56 @@ AudioComponent hk_audio_component_find_next(AudioComponent inComponent, const Au
     return AudioComponentFindNext(inComponent, inDesc);
 }
 
+/* macOS apps set/query HAL-only properties (kAudioDevicePropertyBufferFrameSize 'fsiz',
+   kAudioOutputUnitProperty_CurrentDevice = 2000, kAudioDevicePropertyNominalSampleRate 'nsrt')
+   on DefaultOutput/HALOutput AudioUnits. iOS RemoteIO returns kAudioUnitErr_InvalidProperty for
+   these; accept/answer them cleanly so Blender (audaspace) and other CoreAudio apps proceed. */
+OSStatus hk_audio_unit_set_property(AudioUnit inUnit, AudioUnitPropertyID inID, AudioUnitScope inScope,
+                                    AudioUnitElement inElement, const void *inData, UInt32 inDataSize) {
+    OSStatus st = AudioUnitSetProperty(inUnit, inID, inScope, inElement, inData, inDataSize);
+#if TARGET_OS_IPHONE
+    if (st != noErr) {
+        if (inID == 'fsiz') {
+            if (inData && inDataSize >= sizeof(UInt32)) {
+                UInt32 maxFrames = *(const UInt32 *)inData;
+                if (maxFrames > 0) {
+                    (void)AudioUnitSetProperty(inUnit, kAudioUnitProperty_MaximumFramesPerSlice,
+                                               kAudioUnitScope_Global, 0, &maxFrames, sizeof(maxFrames));
+                }
+            }
+            return noErr;
+        }
+        if (inID == 2000 /* kAudioOutputUnitProperty_CurrentDevice */ || inID == 'nsrt') {
+            return noErr;
+        }
+    }
+#endif
+    return st;
+}
+
+OSStatus hk_audio_unit_get_property(AudioUnit inUnit, AudioUnitPropertyID inID, AudioUnitScope inScope,
+                                    AudioUnitElement inElement, void *outData, UInt32 *ioDataSize) {
+    OSStatus st = AudioUnitGetProperty(inUnit, inID, inScope, inElement, outData, ioDataSize);
+#if TARGET_OS_IPHONE
+    if (st != noErr && outData && ioDataSize) {
+        if (inID == 'fsiz' && *ioDataSize >= sizeof(UInt32)) {
+            *(UInt32 *)outData = 512;
+            *ioDataSize = sizeof(UInt32);
+            return noErr;
+        }
+        if (inID == 2000 /* kAudioOutputUnitProperty_CurrentDevice */ && *ioDataSize >= sizeof(UInt32)) {
+            *(UInt32 *)outData = kHKDefaultOutputDeviceID;
+            *ioDataSize = sizeof(UInt32);
+            return noErr;
+        }
+        if (inID == 'nsrt' && *ioDataSize >= sizeof(Float64)) {
+            *(Float64 *)outData = 48000.0;
+            *ioDataSize = sizeof(Float64);
+            return noErr;
+        }
+    }
+#endif
+    return st;
+}
+
+
