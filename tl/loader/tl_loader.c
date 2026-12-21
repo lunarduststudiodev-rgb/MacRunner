@@ -5295,11 +5295,35 @@ static int rt_getrlimit(int resource, struct rlimit *rlp) {
     return rc;
 }
 
+static int rt_sigaction(int sig, const struct sigaction *act, struct sigaction *oact) {
+    /* Protect Henge's JIT guard (SIGTRAP/SIGBUS), crash handlers, and SIGPIPE from being overwritten
+       by in-process child runtimes (e.g. Go's runtime.initsig installing handlers on every signal). */
+    int ns = ns_of(__builtin_return_address(0));
+    if (ns > 0 && act) {
+        switch (sig) {
+        case SIGTRAP:
+        case SIGBUS:
+        case SIGSEGV:
+        case SIGABRT:
+        case SIGILL:
+        case SIGFPE:
+        case SIGSYS:
+        case SIGPIPE:
+            if (oact) sigaction(sig, NULL, oact);
+            return 0;
+        default:
+            break;
+        }
+    }
+    return sigaction(sig, act, oact);
+}
+
 void *tl_runtime_lookup(const char *sym) {
     static const struct { const char *name; void *fn; } table[] = {
         {"_dlopen", (void *)rt_dlopen},
         {"_pthread_create", (void *)rt_pthread_create},
         {"_getrlimit", (void *)rt_getrlimit},
+        {"_sigaction", (void *)rt_sigaction},
         {"_mmap", (void *)rt_mmap},
         {"_mprotect", (void *)rt_mprotect},
         {"_munmap", (void *)rt_munmap},
