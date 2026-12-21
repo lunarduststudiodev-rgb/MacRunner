@@ -127,8 +127,12 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
             ]];
         else if (electron)
             /* Electron as one process (HENGE_TL_ELECTRON_SINGLE): its Node.js has already enabled V8's WebAssembly
-               trap handler in this process, and the renderer's second enabling would be fatal. */
-            [args addObjectsFromArray:@[@"--single-process", @"--disable-features=RemoteCoreAnimationAPI,WebAssemblyTrapHandler"]];
+               trap handler in this process, and the renderer's second enabling would be fatal. Keep GPU and network
+               services in-process too so no helper process loads a second copy of Electron Framework. */
+            [args addObjectsFromArray:@[
+                @"--single-process", @"--in-process-gpu", @"--enable-features=NetworkServiceInProcess2",
+                @"--disable-features=RemoteCoreAnimationAPI,WebAssemblyTrapHandler,SpareRendererForSitePerProcess",
+            ]];
         else
             [args addObjectsFromArray:@[@"--single-process", @"--disable-features=RemoteCoreAnimationAPI"]];
         [args addObjectsFromArray:@[

@@ -65,6 +65,10 @@ struct MacRunnerApp: App {
         HengeLog.logFootprint("app-launch")
         JITBootstrap.noteLaunchState()
         HengeLog.log("app", "increased memory limit: \(Entitlements.increasedMemory ? "yes" : "no"); extended addressing: \(Entitlements.extendedAddressing ? "yes" : "no"); limit \(Entitlements.memoryLimitAtLaunch >> 20) MB")
+        if !Entitlements.extendedAddressing && getenv("HENGE_TL_ELECTRON_MULTI") == nil {
+            setenv("HENGE_TL_ELECTRON_SINGLE", "1", 0)
+            HengeLog.log("app", "extended addressing absent: defaulting Electron apps to --single-process")
+        }
         JITBootstrap.installTrapGuard()
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
     }
