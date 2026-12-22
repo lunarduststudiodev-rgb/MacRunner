@@ -40,6 +40,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         super.init(frame: frame)
         backgroundColor = UIColor(white: 0.08, alpha: 1)
         isMultipleTouchEnabled = true // two-finger taps and slides (a view gets one touch otherwise)
+        stage.name = "MacScreenStage"
         stage.anchorPoint = .zero
         stage.isGeometryFlipped = true // the Mac's way up: origin at the bottom left
         stage.masksToBounds = true
@@ -451,27 +452,38 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         placeStage()
     }
 
-    /// Puts every window the app shows at its place, back to front.
+    /// Puts every window the app shows at its place, back to front. Unchanged trees are left alone:
+    /// detaching a guest CAMetalLayer even briefly makes its nextDrawable nil.
     func refresh() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        holders.forEach { $0.removeFromSuperlayer() }
-        holders.removeAll()
         let count = Int(henge_tl_app_window_count())
+        var specs: [(CALayer, CGRect)] = []
+        specs.reserveCapacity(count)
         for i in 0..<count {
             guard let raw = henge_tl_app_window_layer(Int32(i)) else { continue }
             let root = Unmanaged<CALayer>.fromOpaque(raw).takeUnretainedValue()
             var x = 0.0, y = 0.0, w = 0.0, h = 0.0
             guard henge_tl_app_window_frame(Int32(i), &x, &y, &w, &h) == 0 else { continue }
-            let holder = CALayer()
-            holder.anchorPoint = .zero
-            holder.frame = CGRect(x: x, y: y, width: w, height: h)
-            root.removeFromSuperlayer()
-            holder.addSublayer(root)
-            stage.addSublayer(holder)
-            holders.append(holder)
+            specs.append((root, CGRect(x: x, y: y, width: w, height: h)))
         }
-        CATransaction.commit()
+        let unchanged = specs.count == holders.count && zip(specs, holders).allSatisfy { spec, holder in
+            holder.sublayers?.first === spec.0 && holder.frame == spec.1
+        }
+        if !unchanged {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            holders.forEach { $0.removeFromSuperlayer() }
+            holders.removeAll()
+            for (root, frame) in specs {
+                let holder = CALayer()
+                holder.anchorPoint = .zero
+                holder.frame = frame
+                root.removeFromSuperlayer()
+                holder.addSublayer(root)
+                stage.addSublayer(holder)
+                holders.append(holder)
+            }
+            CATransaction.commit()
+        }
 
         // Mount any real UIKit views (e.g., WKWebView / Tauri WryWebView) directly into
         // MacScreenView so WebKit renders live and receives native iOS touch, scroll, and keyboard.
@@ -844,6 +856,16 @@ final class MacScreenHostVC: UIViewController {
 struct MacScreenView: UIViewControllerRepresentable {
     let screen: CGSize
     var isMinimized: Bool = false
+    final class Coordinator {
+        var screen: CGSize?
+        var minimized: Bool?
+    }
+    func makeCoordinator() -> Coordinator {
+        let c = Coordinator()
+        c.screen = screen
+        c.minimized = isMinimized
+        return c
+    }
     func makeUIViewController(context: Context) -> MacScreenHostVC {
         let vc = MacScreenHostVC()
         vc.screenView.screen = screen
@@ -851,10 +873,18 @@ struct MacScreenView: UIViewControllerRepresentable {
         return vc
     }
     func updateUIViewController(_ vc: MacScreenHostVC, context: Context) {
+        let c = context.coordinator
         vc.view.isHidden = isMinimized
         vc.view.isUserInteractionEnabled = !isMinimized
-        if !isMinimized {
-            vc.screenView.refresh()
+        if c.screen != screen {
+            c.screen = screen
+            vc.screenView.screen = screen
+            vc.screenView.setNeedsLayout()
+            if !isMinimized { vc.screenView.refresh() }
+        }
+        if c.minimized != isMinimized {
+            c.minimized = isMinimized
+            if !isMinimized { vc.screenView.refresh() }
         }
     }
 }
@@ -955,6 +985,32 @@ final class MacAppFPS: ObservableObject {
     deinit { timer?.invalidate() }
 }
 
+/// Its own view so the half-second FPS publication only invalidates this badge, not MacAppScreen
+/// (removing and re-adding the guest's window layers on every tick detaches CAMetalLayer).
+private struct MacFPSOverlay: View {
+    @StateObject private var meter = MacAppFPS()
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(meter.fps >= 30 ? Color.green : (meter.fps > 0 ? Color.yellow : Color.gray))
+                .frame(width: 6, height: 6)
+            Text("\(meter.fps) FPS")
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.white)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.6), in: Capsule())
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.leading, 14)
+        .padding(.top, 14)
+        .allowsHitTesting(false)
+        .onAppear { meter.setActive(true) }
+        .onDisappear { meter.setActive(false) }
+    }
+}
+
 /// The full-screen place a windowed Mac app runs in: loads it, enters its main, shows its windows.
 struct MacAppScreen: View {
     let app: MacApp
@@ -973,7 +1029,6 @@ struct MacAppScreen: View {
     @AppStorage("henge.tl.resH") private var resH = 0
     @AppStorage("henge.tl.resRetina") private var resRetina = false
     @AppStorage("henge.tl.showFPS") private var showFPS = false
-    @StateObject private var fpsMeter = MacAppFPS()
 
     private static func activeDisplayScreen() -> UIScreen {
         for scene in UIApplication.shared.connectedScenes {
@@ -1116,22 +1171,8 @@ struct MacAppScreen: View {
                 .zIndex(100)
             }
             if showFPS {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(fpsMeter.fps >= 30 ? Color.green : (fpsMeter.fps > 0 ? Color.yellow : Color.gray))
-                        .frame(width: 6, height: 6)
-                    Text("\(fpsMeter.fps) FPS")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(.black.opacity(0.6), in: Capsule())
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.leading, 14)
-                .padding(.top, 14)
-                .allowsHitTesting(false)
-                .zIndex(101)
+                MacFPSOverlay()
+                    .zIndex(101)
             }
             if let loadFailure {
                 ZStack {
@@ -1162,12 +1203,7 @@ struct MacAppScreen: View {
         }
         .statusBarHidden(!isMinimized)
         .task { await start() }
-        .onAppear { fpsMeter.setActive(showFPS) }
-        .onChange(of: showFPS) { _, on in fpsMeter.setActive(on) }
-        .onDisappear {
-            PointerLock.set(false)
-            fpsMeter.setActive(false)
-        }
+        .onDisappear { PointerLock.set(false) }
     }
 
     private func start() async {

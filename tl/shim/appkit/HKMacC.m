@@ -1168,12 +1168,22 @@ static BOOL hk_ms_supportsBary(id self, SEL c) {
     return NO;
 }
 
-/* Count each Metal drawable handed to a layer as one presented frame. */
+/* Count each Metal drawable handed to a guest window layer as one presented frame. Guest windows live under
+   MacScreenUIView's named stage layer; host SwiftUI/Metal layers are not counted (and never touch the loader's
+   image list). */
 typedef id (*HKNextDrawableFn)(id, SEL);
 static HKNextDrawableFn g_hk_oNextDrawable;
 static id hk_ms_nextDrawable(id self, SEL c) {
     id d = g_hk_oNextDrawable ? g_hk_oNextDrawable(self, c) : nil;
-    if (d && tl_image_containing(__builtin_return_address(0)) != NULL) henge_tl_frame_tick();
+    if (d) {
+        CALayer *l = (CALayer *)self;
+        for (int i = 0; l && i < 32; i++, l = l.superlayer) {
+            if ([l.name isEqualToString:@"MacScreenStage"]) {
+                henge_tl_frame_tick();
+                break;
+            }
+        }
+    }
     return d;
 }
 
