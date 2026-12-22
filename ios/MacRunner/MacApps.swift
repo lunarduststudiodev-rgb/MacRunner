@@ -432,9 +432,22 @@ final class MacAppsStore: ObservableObject {
     }
 
     func delete(_ app: MacApp) {
-        try? FileManager.default.removeItem(at: app.url)
+        var firstError: String?
+        do {
+            try FileManager.default.removeItem(at: app.url)
+        } catch {
+            if !FileManager.default.fileExists(atPath: app.url.path) { /* already gone */ }
+            else { firstError = error.localizedDescription }
+        }
         try? FileManager.default.removeItem(at: Self.output(for: app))
         try? FileManager.default.removeItem(at: MacAppLaunchProfile.isolatedHomeDirectory(for: app))
+        if let firstError {
+            HengeLog.log("macapps", "delete \(app.name) failed: \(firstError)")
+            problem = L10n.format("Could not delete %@: %@", app.name, firstError)
+        } else {
+            HengeLog.log("macapps", "deleted \(app.name) (\(app.url.path))")
+            problem = nil
+        }
         reload()
     }
 

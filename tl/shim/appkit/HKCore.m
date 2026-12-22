@@ -1913,7 +1913,7 @@ void hk_post_key(NSWindow *window, NSEventType type, unsigned short keycode, NSS
               @"NSDeviceBitsPerSample" : @8,
               @"NSDeviceColorSpaceName" : @"NSCalibratedRGBColorSpace" };
 }
-- (NSString *)localizedName { return @"iDream"; }
+- (NSString *)localizedName { return @"MacRunner"; }
 - (NSColorSpace *)colorSpace { return cls_msg([NSColorSpace class], @selector(sRGBColorSpace)); }
 - (NSInteger)depth { return 0x208; }
 - (NSInteger)maximumFramesPerSecond { return 60; }

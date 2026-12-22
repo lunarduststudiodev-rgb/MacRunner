@@ -218,6 +218,7 @@ struct MacRunnerShellView: View {
                 M3DeleteConfirmOverlay(app: pending, p: p) {
                     withAnimation(.easeInOut(duration: 0.16)) { pendingDeleteApp = nil }
                 } onConfirm: {
+                    HengeLog.log("macapps", "delete confirmed: \(pending.name)")
                     let next = store.apps.first(where: { $0.id != pending.id })?.id
                     store.delete(pending)
                     withAnimation(.easeInOut(duration: 0.16)) { pendingDeleteApp = nil }
@@ -231,7 +232,7 @@ struct MacRunnerShellView: View {
                         isGUIMinimized = false
                     }
                 }
-                .zIndex(200)
+                .zIndex(300)
                 .transition(.opacity)
             }
         }
@@ -556,7 +557,10 @@ struct MacRunnerShellView: View {
                                 shortcutModalApp = target
                             }
                         },
-                        onRequestDelete: { pendingDeleteApp = $0 }
+                        onRequestDelete: { target in
+                            HengeLog.log("macapps", "delete requested: \(target.name)")
+                            pendingDeleteApp = target
+                        }
                     )
                     .id(app.id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -616,7 +620,10 @@ struct MacRunnerShellView: View {
                             shortcutModalApp = target
                         }
                     },
-                    onRequestDelete: { pendingDeleteApp = $0 }
+                    onRequestDelete: { target in
+                        HengeLog.log("macapps", "delete requested: \(target.name)")
+                        pendingDeleteApp = target
+                    }
                 )
                 .navigationBarTitleDisplayMode(.inline)
             }
@@ -1064,7 +1071,7 @@ private struct M3AppInspectorView: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Add Home Screen Shortcut")
 
-                            Button(role: .destructive) {
+                            Button {
                                 onRequestDelete(app)
                             } label: {
                                 Image(systemName: "trash")
@@ -1073,6 +1080,7 @@ private struct M3AppInspectorView: View {
                                     .frame(width: 40, height: 40)
                                     .background(p.surface, in: Circle())
                                     .overlay(Circle().stroke(p.outline, lineWidth: 1))
+                                    .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Delete App")

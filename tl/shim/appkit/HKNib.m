@@ -152,7 +152,17 @@ static NSData *main_nib_data(void) {
     NSBundle *app = hk_app_bundle();
     NSString *name = app.infoDictionary[@"NSMainNibFile"];
     if (!name.length) return nil;
+    NSString *nibFile = [name hasSuffix:@".nib"] ? name : [name stringByAppendingPathExtension:@"nib"];
     NSString *path = [app pathForResource:name ofType:@"nib"];
+    if (!path) {
+        /* macOS bundles keep resources in Contents/Resources; iOS NSBundle's lookup can miss a .nib directory
+           there (Unity's MainMenu.nib), so check that layout directly. */
+        NSString *res = [app.bundlePath stringByAppendingPathComponent:@"Contents/Resources"];
+        for (NSString *c in @[ [res stringByAppendingPathComponent:nibFile],
+                               [app.bundlePath stringByAppendingPathComponent:nibFile] ]) {
+            if ([[NSFileManager defaultManager] fileExistsAtPath:c]) { path = c; break; }
+        }
+    }
     BOOL dir = NO;
     if (path && [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&dir] && dir) {
         NSString *inner = [path stringByAppendingPathComponent:@"keyedobjects.nib"];

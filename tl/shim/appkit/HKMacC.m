@@ -409,7 +409,7 @@ HK_FN(uint32_t, CGDisplayIOServicePort, (uint32_t display)) { return display == 
 HK_FN(CFDictionaryRef, IODisplayCreateInfoDictionary, (uint32_t service, uint32_t options)) {
     (void)options;
     if (service == 0) return NULL;
-    NSDictionary *names = @{@"en" : @"iDream Display"};
+    NSDictionary *names = @{@"en" : @"MacRunner Display"};
     NSDictionary *info = @{
         @"DisplayProductName" : names,
         @"DisplayVendorID" : @(0x610),
@@ -1014,6 +1014,7 @@ static id hk_ms_defaultLibBundle(id self, SEL c, NSBundle *b, NSError **err) {
 }
 static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError **err) {
+    fprintf(stderr, "[HKMetal] compile source begin (%lu chars)\n", (unsigned long)src.length);
     id r = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, o, err) : nil;
     hk_ms_report_library("newLibraryWithSource", r, r || !err ? nil : *err,
                          [NSString stringWithFormat:@"(%lu chars)", (unsigned long)src.length]);
@@ -1136,8 +1137,17 @@ static id hk_ms_newPipeErr(id self, SEL c, MTLRenderPipelineDescriptor *d, NSErr
 /* reflection is an out-parameter (MTLAutoreleasedRenderPipelineReflection *), not an object: keep it out of ARC. */
 static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUInteger o, void *refl, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUInteger o, void *refl, NSError **err) {
+    static _Atomic int calls;
+    int n = atomic_fetch_add(&calls, 1);
+    if (n < 120)
+        fprintf(stderr, "[HKMetal] PSO begin label=%s vertex=%s fragment=%s\n",
+                d.label.UTF8String ?: "", d.vertexFunction ? "yes" : "NIL", d.fragmentFunction ? "yes" : "NIL");
     hk_ms_check_pipe(d, "newRenderPipelineStateWithDescriptor:options:reflection:error:");
-    return g_hk_oPipeRefl ? g_hk_oPipeRefl(self, c, d, o, refl, err) : nil;
+    id p = g_hk_oPipeRefl ? g_hk_oPipeRefl(self, c, d, o, refl, err) : nil;
+    if (n < 120)
+        fprintf(stderr, "[HKMetal] PSO end label=%s ok=%d%s%s\n", d.label.UTF8String ?: "", p != nil,
+                (err && *err) ? " err=" : "", (err && *err) ? ((*err).localizedDescription.UTF8String ?: "") : "");
+    return p;
 }
 
 typedef BOOL (*HKSupportsFamilyFn)(id, SEL, NSInteger);
