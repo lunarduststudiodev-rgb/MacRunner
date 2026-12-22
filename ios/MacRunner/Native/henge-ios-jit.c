@@ -194,6 +194,24 @@ static void henge_trap_handler(int sig, siginfo_t *info, void *ctx)
     raise(sig);
 }
 
+void henge_ios_jit_log_signal_context(void *vctx, int fd)
+{
+    if (vctx == NULL || fd < 0) return;
+    ucontext_t *uc = (ucontext_t *)vctx;
+    char buf[320];
+    int n = snprintf(buf, sizeof(buf),
+                     "[ctx] pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
+                     (unsigned long long)uc->uc_mcontext->__ss.__pc,
+                     (unsigned long long)uc->uc_mcontext->__ss.__lr,
+                     (unsigned long long)uc->uc_mcontext->__ss.__sp,
+                     (unsigned long long)uc->uc_mcontext->__ss.__fp,
+                     (unsigned long long)uc->uc_mcontext->__ss.__x[0],
+                     (unsigned long long)uc->uc_mcontext->__ss.__x[1],
+                     (unsigned long long)uc->uc_mcontext->__ss.__x[2],
+                     (unsigned long long)uc->uc_mcontext->__ss.__x[3]);
+    if (n > 0) (void)write(fd, buf, (size_t)n);
+}
+
 void henge_ios_jit_install_trap_handler(void)
 {
     struct sigaction sa;

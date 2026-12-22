@@ -344,6 +344,48 @@ final class MacAppsStore: ObservableObject {
         }
     }
 
+    /// Imports a file downloaded by the Store (or another local source) and optionally removes the source file.
+    func importDownloaded(_ url: URL, deleteAfter: Bool) async -> String? {
+        busy = L10n.format("Importing %@…", url.lastPathComponent)
+        problem = nil
+        let folder = Self.folder
+        let file = url
+        let trouble: String? = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let ext = file.pathExtension.lowercased()
+            var trouble: String?
+            if ext == "dmg" {
+                var err = [CChar](repeating: 0, count: 512)
+                let copied = henge_tl_import_dmg(file.path, folder.path, &err, err.count)
+                if copied <= 0 { trouble = String(cString: err) }
+                HengeLog.log("macapps", "store dmg \(file.lastPathComponent): \(copied) items copied")
+            } else if ext == "pkg" {
+                var err = [CChar](repeating: 0, count: 512)
+                let extracted = henge_tl_import_pkg(file.path, folder.path, &err, err.count)
+                if extracted <= 0 { trouble = String(cString: err) }
+            } else if MacAppsStore.isTarArchive(file) {
+                var err = [CChar](repeating: 0, count: 512)
+                let n = henge_tl_import_tar(file.path, folder.path, &err, err.count)
+                if n <= 0 { trouble = String(cString: err) }
+            } else {
+                let to = folder.appendingPathComponent(file.lastPathComponent)
+                try? fm.removeItem(at: to)
+                do { try fm.copyItem(at: file, to: to) } catch { trouble = error.localizedDescription }
+                if trouble == nil, MacApp(url: to) == nil {
+                    try? fm.removeItem(at: to)
+                    trouble = L10n.format("%@ is not a valid Mac app or executable.", file.lastPathComponent)
+                }
+            }
+            return trouble
+        }.value
+        busy = nil
+        problem = trouble
+        if deleteAfter { try? FileManager.default.removeItem(at: url) }
+        reload()
+        return trouble
+    }
+
     func addSamples() {
         guard let samples = Bundle.main.url(forResource: "tl-samples", withExtension: "dmg") else {
             problem = "Sample programs are not included in this build."

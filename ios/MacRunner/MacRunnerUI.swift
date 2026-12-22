@@ -45,6 +45,7 @@ private extension Color {
 
 enum MacRunnerSection: String, CaseIterable, Identifiable {
     case apps
+    case store
     case archives
     case jit
     case ram
@@ -55,6 +56,7 @@ enum MacRunnerSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .apps: return "Apps"
+        case .store: return "Store"
         case .archives: return "Archives"
         case .jit: return "JIT"
         case .ram: return "RAM"
@@ -65,6 +67,7 @@ enum MacRunnerSection: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .apps: return "square.grid.2x2"
+        case .store: return "bag"
         case .archives: return "archivebox"
         case .jit: return "bolt"
         case .ram: return "memorychip"
@@ -75,6 +78,7 @@ enum MacRunnerSection: String, CaseIterable, Identifiable {
     var activeIcon: String {
         switch self {
         case .apps: return "square.grid.2x2.fill"
+        case .store: return "bag.fill"
         case .archives: return "archivebox.fill"
         case .jit: return "bolt.fill"
         case .ram: return "memorychip.fill"
@@ -450,6 +454,8 @@ struct MacRunnerShellView: View {
             } else {
                 compactAppsStack
             }
+        case .store:
+            MacStoreView(p: p)
         case .archives:
             M3ArchivesView(
                 p: p,

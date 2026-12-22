@@ -68,6 +68,8 @@ typedef struct HengeDualMapping {
  * before any JIT allocation. Safe to call when StikDebug is absent.
  */
 HENGE_EXPORT void henge_ios_jit_install_trap_handler(void);
+/* Writes the interrupted context's pc/lr/sp and x0-x3 (one line) to fd for crash logs. */
+HENGE_EXPORT void henge_ios_jit_log_signal_context(void *ctx, int fd);
 
 /*
  * Allocate one dual-mapped region of `bytes`. Returns a mapping whose rw_addr is

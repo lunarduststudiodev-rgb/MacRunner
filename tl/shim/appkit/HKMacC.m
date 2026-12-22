@@ -891,10 +891,18 @@ static id hk_ms_heapBuf(id self, SEL c, NSUInteger len, NSUInteger o) NS_RETURNS
 static id hk_ms_heapTex(id self, SEL c, MTLTextureDescriptor *d) NS_RETURNS_RETAINED;
 
 static id hk_ms_bufLen(id self, SEL c, NSUInteger len, NSUInteger o) {
-    return ((HKNewBufLenFn)g_hk_oBufLen)(self, c, len, hk_ms_fixOpts(o, "buffer"));
+    NSUInteger fixed = hk_ms_fixOpts(o, "buffer");
+    id r = ((HKNewBufLenFn)g_hk_oBufLen)(self, c, len, fixed);
+    if (!r) fprintf(stderr, "[HKMetal] newBufferWithLength:%lu options:%#lx (fixed %#lx) FAILED\n",
+                    (unsigned long)len, (unsigned long)o, (unsigned long)fixed);
+    return r;
 }
 static id hk_ms_bufBytes(id self, SEL c, const void *ptr, NSUInteger len, NSUInteger o) {
-    return ((HKNewBufBytesFn)g_hk_oBufBytes)(self, c, ptr, len, hk_ms_fixOpts(o, "buffer(bytes)"));
+    NSUInteger fixed = hk_ms_fixOpts(o, "buffer(bytes)");
+    id r = ((HKNewBufBytesFn)g_hk_oBufBytes)(self, c, ptr, len, fixed);
+    if (!r) fprintf(stderr, "[HKMetal] newBufferWithBytes:%lu options:%#lx (fixed %#lx) FAILED\n",
+                    (unsigned long)len, (unsigned long)o, (unsigned long)fixed);
+    return r;
 }
 static id hk_ms_noCopy(id self, SEL c, void *ptr, NSUInteger len, NSUInteger o, id dealloc) {
     return ((HKNewNoCopyFn)g_hk_oNoCopy)(self, c, ptr, len, hk_ms_fixOpts(o, "buffer(noCopy)"), dealloc);
@@ -925,7 +933,7 @@ typedef id (*HKNewDescErrFn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
 typedef id (*HKNewFuncNameFn)(id, SEL, NSString *) NS_RETURNS_RETAINED;
 typedef id (*HKNewFuncDescFn)(id, SEL, MTLFunctionDescriptor *, NSError **) NS_RETURNS_RETAINED;
 typedef id (*HKNewPipeErrFn)(id, SEL, MTLRenderPipelineDescriptor *, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewPipeReflFn)(id, SEL, MTLRenderPipelineDescriptor *, NSUInteger, id, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewPipeReflFn)(id, SEL, MTLRenderPipelineDescriptor *, NSUInteger, void *, NSError **) NS_RETURNS_RETAINED;
 
 static HKNewVoidFn g_hk_oDefaultLib;
 static HKNewBundleFn g_hk_oDefaultLibBundle;
@@ -1114,8 +1122,9 @@ static id hk_ms_newPipeErr(id self, SEL c, MTLRenderPipelineDescriptor *d, NSErr
     hk_ms_check_pipe(d, "newRenderPipelineStateWithDescriptor:error:");
     return g_hk_oPipeErr ? g_hk_oPipeErr(self, c, d, err) : nil;
 }
-static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUInteger o, id refl, NSError **err) NS_RETURNS_RETAINED;
-static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUInteger o, id refl, NSError **err) {
+/* reflection is an out-parameter (MTLAutoreleasedRenderPipelineReflection *), not an object: keep it out of ARC. */
+static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUInteger o, void *refl, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUInteger o, void *refl, NSError **err) {
     hk_ms_check_pipe(d, "newRenderPipelineStateWithDescriptor:options:reflection:error:");
     return g_hk_oPipeRefl ? g_hk_oPipeRefl(self, c, d, o, refl, err) : nil;
 }

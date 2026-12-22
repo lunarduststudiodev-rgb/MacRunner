@@ -266,7 +266,7 @@ enum HengeLog {
         let fatal: [Int32] = [SIGSEGV, SIGABRT, SIGILL, SIGFPE, SIGSYS]
         for sig in fatal {
             var sa = sigaction()
-            sa.__sigaction_u.__sa_sigaction = { received, info, _ in
+            sa.__sigaction_u.__sa_sigaction = { received, info, ctx in
                 // Async-signal-safe only: zero heap allocations, no locks.
                 let prefix: StaticString = "\n*** FATAL SIGNAL "
                 let mid: StaticString = " (fault=0x"
@@ -300,6 +300,7 @@ enum HengeLog {
                 // ALWAYS preserves the crash and backtrace on the next launch.
                 if HengeLog.pipeWriteFD >= 0 {
                     _ = write(HengeLog.pipeWriteFD, dst, pos)
+                    henge_ios_jit_log_signal_context(ctx, HengeLog.pipeWriteFD)
                     tl_gap_dump_fd(HengeLog.pipeWriteFD)
                     backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.pipeWriteFD)
                     fsync(HengeLog.pipeWriteFD)
@@ -307,6 +308,7 @@ enum HengeLog {
 
                 if HengeLog.rawLogFD >= 0 {
                     _ = write(HengeLog.rawLogFD, dst, pos)
+                    henge_ios_jit_log_signal_context(ctx, HengeLog.rawLogFD)
                     tl_gap_dump_fd(HengeLog.rawLogFD)
                     backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.rawLogFD)
                     fsync(HengeLog.rawLogFD)
