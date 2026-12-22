@@ -114,6 +114,8 @@ struct MacRunnerShellView: View {
     @State private var isGUIMinimized = false
     @State private var autoLaunchBanner: String?
     @State private var shortcutModalApp: MacApp?
+    @State private var pendingDeleteApp: MacApp?
+    @State private var compactPath = NavigationPath()
 
     private var p: M3Palette { M3Palette(scheme: colorScheme) }
     private var isRegular: Bool { sizeClass == .regular }
@@ -210,6 +212,27 @@ struct MacRunnerShellView: View {
                 .allowsHitTesting(!isGUIMinimized)
                 .accessibilityHidden(isGUIMinimized)
                 .zIndex(100)
+            }
+
+            if let pending = pendingDeleteApp {
+                M3DeleteConfirmOverlay(app: pending, p: p) {
+                    withAnimation(.easeInOut(duration: 0.16)) { pendingDeleteApp = nil }
+                } onConfirm: {
+                    let next = store.apps.first(where: { $0.id != pending.id })?.id
+                    store.delete(pending)
+                    withAnimation(.easeInOut(duration: 0.16)) { pendingDeleteApp = nil }
+                    if isRegular {
+                        selectedAppID = next
+                    } else {
+                        compactPath = NavigationPath()
+                    }
+                    if activeGUIApp?.id == pending.id {
+                        activeGUIApp = nil
+                        isGUIMinimized = false
+                    }
+                }
+                .zIndex(200)
+                .transition(.opacity)
             }
         }
         .fileImporter(
@@ -533,9 +556,7 @@ struct MacRunnerShellView: View {
                                 shortcutModalApp = target
                             }
                         },
-                        onDeleted: {
-                            selectedAppID = store.apps.first(where: { $0.id != app.id })?.id
-                        }
+                        onRequestDelete: { pendingDeleteApp = $0 }
                     )
                     .id(app.id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -549,7 +570,7 @@ struct MacRunnerShellView: View {
     // MARK: - iPhone NavigationStack
 
     private var compactAppsStack: some View {
-        NavigationStack {
+        NavigationStack(path: $compactPath) {
             VStack(spacing: 0) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -595,7 +616,7 @@ struct MacRunnerShellView: View {
                             shortcutModalApp = target
                         }
                     },
-                    onDeleted: {}
+                    onRequestDelete: { pendingDeleteApp = $0 }
                 )
                 .navigationBarTitleDisplayMode(.inline)
             }
@@ -863,6 +884,64 @@ enum MacAppLaunchProfile {
 
 // MARK: - Concept D App Inspector & Launcher
 
+private struct M3DeleteConfirmOverlay: View {
+    let app: MacApp
+    let p: M3Palette
+    let onCancel: () -> Void
+    let onConfirm: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.5)
+                .ignoresSafeArea()
+                .onTapGesture(perform: onCancel)
+
+            VStack(spacing: 16) {
+                ZStack {
+                    Circle().fill(p.dangerFg.opacity(0.15)).frame(width: 54, height: 54)
+                    Image(systemName: "trash.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(p.dangerFg)
+                }
+                Text(L10n.format("Delete \"%@\"?", app.name))
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(p.textPrimary)
+                    .multilineTextAlignment(.center)
+                Text(L10n.text("This removes the imported app and its Mac Apps data from MacRunner. The original installer is kept."))
+                    .font(.system(size: 13))
+                    .foregroundStyle(p.textSecondary)
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 10) {
+                    Button(action: onCancel) {
+                        Text(L10n.text("Cancel"))
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(p.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(p.surfaceHigh, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    Button(action: onConfirm) {
+                        Text(L10n.text("Delete"))
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Color.red, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(22)
+            .frame(maxWidth: 360)
+            .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+            .shadow(color: .black.opacity(0.32), radius: 28, y: 12)
+            .padding(24)
+        }
+    }
+}
+
 private struct M3AppInspectorView: View {
     let app: MacApp
     let p: M3Palette
@@ -870,15 +949,13 @@ private struct M3AppInspectorView: View {
     let onLaunchGUI: (MacApp) -> Void
     let onResumeGUI: () -> Void
     let onShowShortcut: (MacApp) -> Void
-    let onDeleted: () -> Void
+    let onRequestDelete: (MacApp) -> Void
 
     @ObservedObject private var store = MacAppsStore.shared
-    @Environment(\.dismiss) private var dismiss
 
     @State private var running = false
     @State private var output = ""
     @State private var resultText: String?
-    @State private var confirmDelete = false
 
     @AppStorage("henge.tl.poolMB") private var poolMB = 4096
     @AppStorage("henge.tl.cpuCores") private var cpuCores = 4
@@ -988,7 +1065,7 @@ private struct M3AppInspectorView: View {
                             .accessibilityLabel("Add Home Screen Shortcut")
 
                             Button(role: .destructive) {
-                                confirmDelete = true
+                                onRequestDelete(app)
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 15, weight: .semibold))
@@ -1062,13 +1139,6 @@ private struct M3AppInspectorView: View {
         .background(p.canvas)
         .onAppear { loadAppProfile() }
         .onDisappear { saveAppProfile() }
-        .confirmationDialog(L10n.format("Delete \"%@\"?", app.name), isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button(L10n.text("Delete"), role: .destructive) {
-                store.delete(app)
-                onDeleted()
-                dismiss()
-            }
-        }
     }
 
     private var launchProfileCard: some View {

@@ -145,6 +145,8 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
             [NSString stringWithFormat:@"--window-size=%d,%d", (int)g_presenter.screen_size.width, (int)g_presenter.screen_size.height],
         ]];
     }
+    if ([[NSFileManager defaultManager] fileExistsAtPath:[fw stringByAppendingPathComponent:@"UnityPlayer.dylib"]])
+        [args addObjectsFromArray:@[@"-logFile", @"-"]];
     if ([app.lastPathComponent rangeOfString:@"Cyberpunk" options:NSCaseInsensitiveSearch].location != NSNotFound ||
         [exe.lastPathComponent rangeOfString:@"Cyberpunk" options:NSCaseInsensitiveSearch].location != NSNotFound) {
         [args addObject:@"--launcher-skip"];
@@ -236,6 +238,11 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
             else
                 fprintf(stderr, "henge: tl: chdir(%s) failed: %s\n", app_dir.fileSystemRepresentation, strerror(errno));
         }
+        /* OpenImageIO probes the OCIO config with heuristics and catches the exception it raises for color spaces
+           absent from Blender's config. Our loader's dynamic unwinder cannot catch that C++ exception across images,
+           so ask OIIO to skip its built-in-config heuristics; Blender's own color management is unaffected. */
+        if (!getenv("OIIO_DISABLE_BUILTIN_OCIO_CONFIGS"))
+            setenv("OIIO_DISABLE_BUILTIN_OCIO_CONFIGS", "1", 1);
         fprintf(stderr, "henge: tl: loading the app %s\n", info.executable);
         g_exe = tl_load(&host, info.executable, err, errlen);
         if (!g_exe) return -1;

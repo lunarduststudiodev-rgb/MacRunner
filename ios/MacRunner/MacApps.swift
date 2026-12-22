@@ -434,6 +434,7 @@ final class MacAppsStore: ObservableObject {
     func delete(_ app: MacApp) {
         try? FileManager.default.removeItem(at: app.url)
         try? FileManager.default.removeItem(at: Self.output(for: app))
+        try? FileManager.default.removeItem(at: MacAppLaunchProfile.isolatedHomeDirectory(for: app))
         reload()
     }
 
