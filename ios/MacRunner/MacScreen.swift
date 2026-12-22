@@ -1,6 +1,8 @@
 import SwiftUI
 import UIKit
 import GameController
+import Darwin
+import os
 
 /// A Mac app's screen (Mac apps with windows, experimental): the windows Henge's AppKit hands over, scaled to fit,
 /// with the Mac's pointer drawn over them, fingers as a trackpad (or, in touch mode, as a mouse where they land), and
@@ -1111,9 +1113,12 @@ final class MacScreenHub {
     weak var view: MacScreenUIView?
 }
 
-/// Samples guest frames presented per second (Metal drawables and OpenGL flushes) for the FPS overlay.
+/// Samples guest FPS, physical RAM footprint, available memory before Jetsam, and thermal state for the live HUD.
 final class MacAppFPS: ObservableObject {
     @Published var fps = 0
+    @Published var usedMB: Double = 0
+    @Published var availMB: Double = 0
+    @Published var thermal: ProcessInfo.ThermalState = .nominal
     private var timer: Timer?
     private var lastCount: UInt64 = 0
     private var lastTime: CFTimeInterval = 0
@@ -1123,6 +1128,7 @@ final class MacAppFPS: ObservableObject {
             guard timer == nil else { return }
             lastCount = henge_tl_frame_count()
             lastTime = CACurrentMediaTime()
+            sampleMemoryAndThermal()
             let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.sample() }
             RunLoop.main.add(t, forMode: .common)
             timer = t
@@ -1131,6 +1137,21 @@ final class MacAppFPS: ObservableObject {
             timer = nil
             fps = 0
         }
+    }
+
+    private func sampleMemoryAndThermal() {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
+        let kr = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        if kr == KERN_SUCCESS {
+            usedMB = Double(info.phys_footprint) / 1_048_576.0
+        }
+        availMB = Double(os_proc_available_memory()) / 1_048_576.0
+        thermal = ProcessInfo.processInfo.thermalState
     }
 
     private func sample() {
@@ -1142,28 +1163,72 @@ final class MacAppFPS: ObservableObject {
         fps = Int((Double(delta) / dt).rounded())
         lastCount = count
         lastTime = now
+        sampleMemoryAndThermal()
     }
 
     deinit { timer?.invalidate() }
 }
 
-/// Its own view so the half-second FPS publication only invalidates this badge, not MacAppScreen
+/// Its own view so the half-second HUD publication only invalidates this badge, not MacAppScreen
 /// (removing and re-adding the guest's window layers on every tick detaches CAMetalLayer).
 private struct MacFPSOverlay: View {
     @StateObject private var meter = MacAppFPS()
 
-    var body: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(meter.fps >= 30 ? Color.green : (meter.fps > 0 ? Color.yellow : Color.gray))
-                .frame(width: 6, height: 6)
-            Text("\(meter.fps) FPS")
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(.white)
+    private static func fmtMem(_ mb: Double) -> String {
+        if mb >= 1024 { return String(format: "%.1fG", mb / 1024.0) }
+        return String(format: "%.0fM", mb)
+    }
+
+    private var memColor: Color {
+        if meter.availMB > 0 && meter.availMB < 512 { return .red }
+        if meter.availMB > 0 && meter.availMB < 1024 { return .orange }
+        return .white.opacity(0.92)
+    }
+
+    private var thermalInfo: (label: String, icon: String, color: Color) {
+        switch meter.thermal {
+        case .nominal: return ("Cool", "thermometer.low", .green)
+        case .fair: return ("Warm", "thermometer.medium", .yellow)
+        case .serious: return ("Hot", "thermometer.high", .orange)
+        case .critical: return ("Crit", "flame.fill", .red)
+        @unknown default: return ("Cool", "thermometer.medium", .gray)
         }
+    }
+
+    var body: some View {
+        let th = thermalInfo
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(meter.fps >= 30 ? Color.green : (meter.fps > 0 ? Color.yellow : Color.gray))
+                    .frame(width: 6, height: 6)
+                Text("\(meter.fps) FPS")
+                    .foregroundStyle(.white)
+            }
+
+            Rectangle()
+                .fill(.white.opacity(0.22))
+                .frame(width: 1, height: 11)
+
+            Text("\(Self.fmtMem(meter.usedMB)) / \(Self.fmtMem(meter.availMB)) free")
+                .foregroundStyle(memColor)
+
+            Rectangle()
+                .fill(.white.opacity(0.22))
+                .frame(width: 1, height: 11)
+
+            HStack(spacing: 3) {
+                Image(systemName: th.icon)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(th.label)
+            }
+            .foregroundStyle(th.color)
+        }
+        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(.black.opacity(0.6), in: Capsule())
+        .background(.black.opacity(0.66), in: Capsule())
+        .overlay(Capsule().stroke(.white.opacity(0.14), lineWidth: 0.75))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(.leading, 14)
         .padding(.top, 14)
