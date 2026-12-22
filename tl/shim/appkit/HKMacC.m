@@ -1221,12 +1221,12 @@ static void hk_install_mac_metal_compat(void) {
             Class H = h ? object_getClass(h) : Nil;
 
             id<MTLBuffer> probeBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-            Class B = probeBuf ? object_getClass(probeBuf) : Nil;
-            if (B) {
+            Class BUF = probeBuf ? object_getClass(probeBuf) : Nil;
+            if (BUF) {
                 SEL dmrSel = NSSelectorFromString(@"didModifyRange:");
-                Method bm = class_getInstanceMethod(B, dmrSel);
+                Method bm = class_getInstanceMethod(BUF, dmrSel);
                 if (bm) method_setImplementation(bm, (IMP)hk_ms_didModifyRange);
-                else class_addMethod(B, dmrSel, (IMP)hk_ms_didModifyRange, "v@:{_NSRange=QQ}");
+                else class_addMethod(BUF, dmrSel, (IMP)hk_ms_didModifyRange, "v@:{_NSRange=QQ}");
             }
 
             Class BL = Nil, RE = Nil, SE = Nil;
