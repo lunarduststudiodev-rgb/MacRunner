@@ -1665,6 +1665,18 @@ int henge_tl_import_pkg(const char *pkg_path, const char *dest_dir, char *err, s
         tl_tar_set_err(err, errlen, "cannot stat %s: %s", pkg_path, strerror(errno));
         return -1;
     }
+    if (S_ISDIR(st.st_mode)) {
+        /* Legacy bundle-style package: Contents/Archive.pax[.gz|.bz2|.xz]. */
+        static const char *const arcs[] = { "Contents/Archive.pax.gz", "Contents/Archive.pax.bz2",
+                                            "Contents/Archive.pax.xz", "Contents/Archive.pax" };
+        char arc[PATH_MAX];
+        for (size_t i = 0; i < sizeof arcs / sizeof arcs[0]; i++) {
+            snprintf(arc, sizeof arc, "%s/%s", pkg_path, arcs[i]);
+            if (access(arc, R_OK) == 0) return henge_tl_import_tar(arc, dest_dir, err, errlen);
+        }
+        tl_tar_set_err(err, errlen, "bundle-style .pkg has no Contents/Archive.pax archive");
+        return -1;
+    }
     __atomic_store_n(&g_tl_tar_total, (unsigned long long)st.st_size, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tl_tar_done, 0, __ATOMIC_RELAXED);
     int payloads = 0, entries = 0;

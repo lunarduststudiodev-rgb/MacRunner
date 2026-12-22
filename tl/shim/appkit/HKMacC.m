@@ -1173,7 +1173,7 @@ typedef id (*HKNextDrawableFn)(id, SEL);
 static HKNextDrawableFn g_hk_oNextDrawable;
 static id hk_ms_nextDrawable(id self, SEL c) {
     id d = g_hk_oNextDrawable ? g_hk_oNextDrawable(self, c) : nil;
-    if (d) henge_tl_frame_tick();
+    if (d && tl_image_containing(__builtin_return_address(0)) != NULL) henge_tl_frame_tick();
     return d;
 }
 
