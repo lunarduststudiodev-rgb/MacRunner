@@ -465,8 +465,9 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
             guard henge_tl_app_window_frame(Int32(i), &x, &y, &w, &h) == 0 else { continue }
             specs.append((root, CGRect(x: x, y: y, width: w, height: h)))
         }
-        let unchanged = specs.count == holders.count && zip(specs, holders).allSatisfy { spec, holder in
-            holder.sublayers?.first === spec.0 && holder.frame == spec.1
+        let unchanged = specs.count == holders.count && zip(specs, holders).allSatisfy { pair in
+            let (spec, holder) = pair
+            return holder.sublayers?.first === spec.0 && holder.frame == spec.1
         }
         if !unchanged {
             CATransaction.begin()
