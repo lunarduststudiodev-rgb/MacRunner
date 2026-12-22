@@ -1991,12 +1991,46 @@ void hk_post_key(NSWindow *window, NSEventType type, unsigned short keycode, NSS
 - (NSString *)localizedName { return @"MacRunner"; }
 - (NSColorSpace *)colorSpace { return cls_msg([NSColorSpace class], @selector(sRGBColorSpace)); }
 - (NSInteger)depth { return 0x208; }
-- (NSInteger)maximumFramesPerSecond { return 60; }
+static NSInteger hk_screen_max_fps(void) {
+    static NSInteger cached = 0;
+    if (cached > 0) return cached;
+    Class uis = objc_getClass("UIScreen");
+    if (uis) {
+        id ms = ((id (*)(id, SEL))objc_msgSend)(uis, NSSelectorFromString(@"mainScreen"));
+        if (ms && [ms respondsToSelector:NSSelectorFromString(@"maximumFramesPerSecond")]) {
+            NSInteger fps = ((NSInteger (*)(id, SEL))objc_msgSend)(ms, NSSelectorFromString(@"maximumFramesPerSecond"));
+            if (fps >= 30) { cached = fps; return cached; }
+        }
+    }
+    return 60;
+}
+
+static IMP g_hk_orig_runMode;
+static BOOL hk_runloop_runMode(NSRunLoop *self, SEL _cmd, NSRunLoopMode mode, NSDate *limit) {
+    if (mode && ![mode isEqualToString:NSDefaultRunLoopMode]) {
+        static NSMutableSet<NSString *> *seen;
+        @synchronized (NSRunLoop.class) {
+            if (!seen) seen = [NSMutableSet new];
+            if (![seen containsObject:mode]) {
+                [seen addObject:mode];
+                CFRunLoopAddCommonMode(self.getCFRunLoop, (__bridge CFStringRef)mode);
+            }
+        }
+    }
+    return ((BOOL (*)(id, SEL, id, id))g_hk_orig_runMode)(self, _cmd, mode, limit);
+}
+
+__attribute__((constructor)) static void hk_install_runloop_modes(void) {
+    Method m = class_getInstanceMethod([NSRunLoop class], @selector(runMode:beforeDate:));
+    if (m) g_hk_orig_runMode = method_setImplementation(m, (IMP)hk_runloop_runMode);
+}
+
+- (NSInteger)maximumFramesPerSecond { return hk_screen_max_fps(); }
 - (CGFloat)maximumExtendedDynamicRangeColorComponentValue { return 1; }
 - (CGFloat)maximumPotentialExtendedDynamicRangeColorComponentValue { return 1; }
 - (CGFloat)maximumReferenceExtendedDynamicRangeColorComponentValue { return 0; }
-- (NSTimeInterval)minimumRefreshInterval { return 1.0 / 60; }
-- (NSTimeInterval)maximumRefreshInterval { return 1.0 / 60; }
+- (NSTimeInterval)minimumRefreshInterval { return 1.0 / (double)hk_screen_max_fps(); }
+- (NSTimeInterval)maximumRefreshInterval { return 1.0 / 60.0; }
 - (NSTimeInterval)displayUpdateGranularity { return 0; }
 - (NSEdgeInsets)safeAreaInsets { return NSEdgeInsetsZero; }
 - (NSRect)convertRectToBacking:(NSRect)r {

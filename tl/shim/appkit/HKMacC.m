@@ -419,9 +419,13 @@ HK_FN(CFDictionaryRef, IODisplayCreateInfoDictionary, (uint32_t service, uint32_
     return CFBridgingRetain(info);
 }
 /* A display mode is a dictionary here; its getters answer for the one display whatever mode they are given. */
+static double hk_display_refresh_rate(void) {
+    NSInteger fps = [NSScreen mainScreen].maximumFramesPerSecond;
+    return fps >= 30 ? (double)fps : 60.0;
+}
 static NSDictionary *hk_mode_dict(size_t w, size_t h, size_t pw, size_t ph, int32_t mid) {
     return @{@"Width" : @(w), @"Height" : @(h), @"PixelWidth" : @(pw), @"PixelHeight" : @(ph),
-             @"RefreshRate" : @60, @"ID" : @(mid)};
+             @"RefreshRate" : @(hk_display_refresh_rate()), @"ID" : @(mid)};
 }
 static NSDictionary *hk_mode_as_dict(CFTypeRef mode) {
     id obj = mode ? (__bridge id)mode : nil;
@@ -443,7 +447,7 @@ HK_FN(size_t, CGDisplayModeGetHeight, (CFTypeRef mode)) {
 }
 HK_FN(double, CGDisplayModeGetRefreshRate, (CFTypeRef mode)) {
     NSDictionary *d = hk_mode_as_dict(mode);
-    return d ? [d[@"RefreshRate"] doubleValue] : 60;
+    return d ? [d[@"RefreshRate"] doubleValue] : hk_display_refresh_rate();
 }
 HK_FN(void, CGDisplayModeRelease, (CFTypeRef mode)) {
     if (mode) CFRelease(mode);

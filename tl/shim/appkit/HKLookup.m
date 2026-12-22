@@ -6,7 +6,9 @@
 #include "../../loader/tl_loader.h"
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <stdarg.h>
 #include <string.h>
+#include <syslog.h>
 
 static const char *own_image(void) {
     static const char *path;
@@ -92,10 +94,18 @@ static bool hk_swift_isOSVersionAtLeastOrVariant(bool useVariant, intptr_t major
     return true;
 }
 
+static void hk_syslog_darwin(int pri, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsyslog(pri, fmt, ap);
+    va_end(ap);
+}
+
 void *hk_lookup(const char *install_name, const char *symbol) {
     if (!symbol || symbol[0] != '_') return NULL;
     if (!strcmp(symbol, "_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF"))
         return (void *)hk_swift_isOSVersionAtLeastOrVariant;
+    if (!strcmp(symbol, "_syslog$DARWIN_EXTSN")) return (void *)hk_syslog_darwin;
     /* Guest SecItem* calls use MacRunner's plist-backed Keychain to avoid -34018 on sideloaded builds
        without shadowing the host app's real Security.framework symbols. */
     if (!strcmp(symbol, "_SecItemAdd")) return (void *)hk_sec_item_add;
