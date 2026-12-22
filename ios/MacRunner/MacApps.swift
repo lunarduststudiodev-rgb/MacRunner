@@ -218,13 +218,51 @@ final class MacAppsStore: ObservableObject {
             || lower.hasSuffix(".txz")
     }
 
+    nonisolated static func cleanupOrphans(in folder: URL, shared: URL) {
+        let fm = FileManager.default
+        var removedCount = 0
+        for dir in [folder, shared] {
+            let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+            for item in items {
+                let name = item.lastPathComponent
+                if name.hasPrefix(".macrunner_") || (dir == folder && name == "Contents") {
+                    if (try? fm.removeItem(at: item)) != nil { removedCount += 1 }
+                }
+            }
+        }
+        let tmp = fm.temporaryDirectory
+        let tmpItems = (try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? []
+        for item in tmpItems where item.lastPathComponent != "idream-log-share" {
+            if (try? fm.removeItem(at: item)) != nil { removedCount += 1 }
+        }
+        if removedCount > 0 {
+            HengeLog.log("macapps", "cleaned up \(removedCount) orphaned temp/partial import item(s)")
+        }
+    }
+
+    nonisolated static func runStagedImport(in folder: URL, work: (URL) -> Bool) {
+        let fm = FileManager.default
+        let staging = folder.appendingPathComponent(".macrunner_staging_\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: staging) }
+        guard work(staging) else { return }
+        let items = (try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)) ?? []
+        for item in items where !item.lastPathComponent.hasPrefix(".") {
+            let dest = folder.appendingPathComponent(item.lastPathComponent)
+            try? fm.removeItem(at: dest)
+            try? fm.moveItem(at: item, to: dest)
+        }
+    }
+
     func reload() {
         let folder = Self.folder
         let shared = Sharing.folder
+        let isBusy = (busy != nil)
         Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
             try? fm.createDirectory(at: shared, withIntermediateDirectories: true)
+            if !isBusy { Self.cleanupOrphans(in: folder, shared: shared) }
             var candidates: [URL] = []
             var tarCandidates: [URL] = []
             for dir in [folder, shared] {
@@ -330,7 +368,11 @@ final class MacAppsStore: ObservableObject {
             var trouble: String?
             if url.pathExtension.lowercased() == "dmg" {
                 var err = [CChar](repeating: 0, count: 512)
-                let copied = henge_tl_import_dmg(url.path, folder.path, &err, err.count)
+                var copied: Int32 = 0
+                Self.runStagedImport(in: folder) { staging in
+                    copied = henge_tl_import_dmg(url.path, staging.path, &err, err.count)
+                    return copied > 0
+                }
                 if copied <= 0 { trouble = String(cString: err) }
                 HengeLog.log("macapps", "\(url.lastPathComponent): \(copied) items copied\(copied <= 0 ? " (\(String(cString: err)))" : "")")
             } else if url.pathExtension.lowercased() == "pkg" {
@@ -346,7 +388,11 @@ final class MacAppsStore: ObservableObject {
                     }
                 }
                 var err = [CChar](repeating: 0, count: 512)
-                let extracted = henge_tl_import_pkg(url.path, folder.path, &err, err.count)
+                var extracted: Int32 = 0
+                Self.runStagedImport(in: folder) { staging in
+                    extracted = henge_tl_import_pkg(url.path, staging.path, &err, err.count)
+                    return extracted > 0
+                }
                 poller.cancel()
                 if extracted <= 0 { trouble = String(cString: err) }
                 HengeLog.log("macapps", "pkg \(url.lastPathComponent): \(extracted) entries extracted\(extracted <= 0 ? " (\(String(cString: err)))" : "")")
@@ -381,7 +427,11 @@ final class MacAppsStore: ObservableObject {
             var trouble: String?
             if ext == "dmg" {
                 var err = [CChar](repeating: 0, count: 512)
-                let copied = henge_tl_import_dmg(file.path, folder.path, &err, err.count)
+                var copied: Int32 = 0
+                MacAppsStore.runStagedImport(in: folder) { staging in
+                    copied = henge_tl_import_dmg(file.path, staging.path, &err, err.count)
+                    return copied > 0
+                }
                 if copied <= 0 { trouble = String(cString: err) }
                 HengeLog.log("macapps", "store dmg \(file.lastPathComponent): \(copied) items copied")
             } else if ext == "pkg" {
@@ -397,7 +447,11 @@ final class MacAppsStore: ObservableObject {
                     }
                 }
                 var err = [CChar](repeating: 0, count: 512)
-                let extracted = henge_tl_import_pkg(file.path, folder.path, &err, err.count)
+                var extracted: Int32 = 0
+                MacAppsStore.runStagedImport(in: folder) { staging in
+                    extracted = henge_tl_import_pkg(file.path, staging.path, &err, err.count)
+                    return extracted > 0
+                }
                 poller.cancel()
                 if extracted <= 0 { trouble = String(cString: err) }
                 HengeLog.log("macapps", "store pkg \(file.lastPathComponent): \(extracted) entries extracted\(extracted <= 0 ? " (\(String(cString: err)))" : "")")
