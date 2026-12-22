@@ -187,12 +187,71 @@ final class MacAppsStore: ObservableObject {
     static let shared = MacAppsStore()
     @Published private(set) var apps: [MacApp] = []
     @Published private(set) var archives: [MacTarArchive] = []
+    @Published private(set) var externalFolder: URL?
     @Published var busy: String?
     @Published var problem: String?
+
+    private static let externalBookmarkKey = "macrunner.externalFolderBookmark"
+    private var externalScoped = false
 
     static var folder: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return docs.appendingPathComponent("Mac Apps", isDirectory: true)
+    }
+
+    var installFolder: URL { externalFolder ?? Self.folder }
+
+    init() {
+        restoreExternalFolder()
+    }
+
+    private func restoreExternalFolder() {
+        guard let data = UserDefaults.standard.data(forKey: Self.externalBookmarkKey) else { return }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+            return
+        }
+        externalScoped = url.startAccessingSecurityScopedResource()
+        if FileManager.default.fileExists(atPath: url.path) {
+            externalFolder = url
+            if stale, let fresh = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                UserDefaults.standard.set(fresh, forKey: Self.externalBookmarkKey)
+            }
+            HengeLog.log("macapps", "restored external install folder: \(url.path)")
+        } else {
+            if externalScoped { url.stopAccessingSecurityScopedResource(); externalScoped = false }
+            externalFolder = nil
+        }
+    }
+
+    func setExternalFolder(_ url: URL) {
+        if let prev = externalFolder, externalScoped {
+            prev.stopAccessingSecurityScopedResource()
+            externalScoped = false
+        }
+        externalScoped = url.startAccessingSecurityScopedResource()
+        do {
+            let data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+            UserDefaults.standard.set(data, forKey: Self.externalBookmarkKey)
+            externalFolder = url
+            problem = nil
+            HengeLog.log("macapps", "set external install folder: \(url.path)")
+        } catch {
+            if externalScoped { url.stopAccessingSecurityScopedResource(); externalScoped = false }
+            problem = error.localizedDescription
+        }
+        reload()
+    }
+
+    func clearExternalFolder() {
+        if let prev = externalFolder, externalScoped {
+            prev.stopAccessingSecurityScopedResource()
+            externalScoped = false
+        }
+        UserDefaults.standard.removeObject(forKey: Self.externalBookmarkKey)
+        externalFolder = nil
+        HengeLog.log("macapps", "reset install folder to internal storage")
+        reload()
     }
 
     nonisolated private static func pkgBusyText(_ name: String) -> String {
@@ -257,15 +316,21 @@ final class MacAppsStore: ObservableObject {
     func reload() {
         let folder = Self.folder
         let shared = Sharing.folder
+        let extFolder = externalFolder
         let isBusy = (busy != nil)
         Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
             try? fm.createDirectory(at: shared, withIntermediateDirectories: true)
-            if !isBusy { Self.cleanupOrphans(in: folder, shared: shared) }
+            if !isBusy {
+                Self.cleanupOrphans(in: folder, shared: shared)
+                if let extFolder { Self.cleanupOrphans(in: extFolder, shared: shared) }
+            }
             var candidates: [URL] = []
             var tarCandidates: [URL] = []
-            for dir in [folder, shared] {
+            var searchDirs = [folder, shared]
+            if let extFolder { searchDirs.append(extFolder) }
+            for dir in searchDirs {
                 let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey])) ?? []
                 for item in items where !item.lastPathComponent.hasPrefix(".") && item.pathExtension != "txt" {
                     if Self.isTarArchive(item) {
@@ -307,7 +372,7 @@ final class MacAppsStore: ObservableObject {
         let name = url.lastPathComponent
         busy = L10n.format("Extracting %@…", name)
         problem = nil
-        let folder = Self.folder
+        let folder = installFolder
         let srcDir = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
         let sharedPath = Sharing.folder.resolvingSymlinksInPath().standardizedFileURL.path
         let inShared = (srcDir == sharedPath || srcDir.hasPrefix(sharedPath + "/"))
@@ -361,7 +426,7 @@ final class MacAppsStore: ObservableObject {
         let scoped = url.startAccessingSecurityScopedResource()
         busy = L10n.format("Importing %@…", url.lastPathComponent)
         problem = nil
-        let folder = Self.folder
+        let folder = installFolder
         Task.detached(priority: .userInitiated) {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -418,7 +483,7 @@ final class MacAppsStore: ObservableObject {
     func importDownloaded(_ url: URL, deleteAfter: Bool) async -> String? {
         busy = L10n.format("Importing %@…", url.lastPathComponent)
         problem = nil
-        let folder = Self.folder
+        let folder = installFolder
         let file = url
         let trouble: String? = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
@@ -518,6 +583,7 @@ struct MacAppsView: View {
     @ObservedObject private var jit = JITCoordinator.shared
     @Environment(\.locale) private var interfaceLocale
     @State private var picking = false
+    @State private var pickingExternal = false
     @State private var pendingTar: MacTarArchive?
 
     var body: some View {
@@ -569,7 +635,38 @@ struct MacAppsView: View {
                     Text(L10n.text("Run ARM64 macOS apps and command-line tools directly on iOS and iPadOS."))
                         .font(.system(size: 14)).foregroundStyle(Desk.dim)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 4).padding(.bottom, 12)
+                        .padding(.horizontal, 4).padding(.bottom, 10)
+
+                    HStack(spacing: 10) {
+                        Image(systemName: store.externalFolder != nil ? "externaldrive.fill" : "internaldrive")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(store.externalFolder != nil ? Desk.good : Desk.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L10n.text("Install Location"))
+                                .font(.system(size: 12, weight: .medium)).foregroundStyle(Desk.dim)
+                            Text(store.externalFolder.map { "External: \($0.lastPathComponent)" } ?? L10n.text("Internal Storage"))
+                                .font(.system(size: 14, weight: .semibold)).foregroundStyle(Desk.text)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if store.externalFolder != nil {
+                            Button(L10n.text("Internal")) { store.clearExternalFolder() }
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(Desk.dim)
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(Desk.page, in: Capsule())
+                                .buttonStyle(.plain)
+                        }
+                        Button(L10n.text("Choose Drive")) { pickingExternal = true }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Desk.accent)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Desk.accent.opacity(0.14), in: Capsule())
+                            .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .deskCard()
+                    .padding(.bottom, 12)
                     if let busy = store.busy { NoticeRow(symbol: "arrow.down.circle.fill", text: busy).padding(.bottom, 10) }
                     if let problem = store.problem { NoticeRow(symbol: "exclamationmark.triangle.fill", text: problem, tint: Desk.warn).padding(.bottom, 10) }
                     if !store.archives.isEmpty {
@@ -620,6 +717,11 @@ struct MacAppsView: View {
             .fileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .gzip, .bz2, .data] + ["tar", "tgz", "tbz2", "pkg"].compactMap { UTType(filenameExtension: $0) }) { result in
                 if case let .success(url) = result { store.bring(in: url) }
             }
+            .background(
+                Color.clear.fileImporter(isPresented: $pickingExternal, allowedContentTypes: [.folder]) { result in
+                    if case let .success(url) = result { store.setExternalFolder(url) }
+                }
+            )
             .confirmationDialog(
                 L10n.format("Extract \"%@\"?", pendingTar?.name ?? ""),
                 isPresented: Binding(get: { pendingTar != nil }, set: { if !$0 { pendingTar = nil } }),
