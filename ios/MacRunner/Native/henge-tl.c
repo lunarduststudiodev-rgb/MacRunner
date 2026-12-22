@@ -161,6 +161,8 @@ typedef struct DmgScan {
     int nroot;
 } DmgScan;
 
+static int henge_tl_import_pkg_node(TlVolume *vol, const TlNode *node, const char *dest_dir, char *err, size_t errlen);
+
 int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errlen) {
     TlDisk *disk = tl_disk_open(dmg, err, errlen);
     if (!disk) return -1;
@@ -259,22 +261,31 @@ int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errl
         tl_disk_close(disk);
         return -1;
     }
-    /* Some images hold a .pkg installer at the top level (a package wrapped in a disk image). */
+    /* Some images hold a .pkg installer at the top level (a package wrapped in a disk image).
+       Stream regular .pkg files directly from the DMG volume so we don't need 2x disk space for a temp copy. */
     for (int i = 0; !copied && i < st->pkgs.count; i++) {
-        char from[PATH_MAX], tmp[2048], why[512] = "";
+        char from[PATH_MAX], pkg_err[256] = "";
         dmg_join_path(from, sizeof from, "/", st->pkgs.items[i]);
-        snprintf(tmp, sizeof tmp, "%s/.macrunner_dmg_pkg_%d_%d.pkg", dir, (int)getpid(), i);
-        unlink(tmp);
-        fprintf(stderr, "[macapps] dmg: extracting %s to import its package\n", st->pkgs.items[i]);
-        if (tl_volume_extract(vol, from, tmp, why, sizeof why) != 0) {
-            fprintf(stderr, "[macapps] dmg: could not extract %s: %s\n", st->pkgs.items[i], why);
-            snprintf(err, errlen, "Could not copy %s: %s", st->pkgs.items[i], why);
+        TlNode pnode;
+        int n = -1;
+        if (tl_volume_lookup(vol, from, &pnode) == 0 && S_ISREG(pnode.mode)) {
+            fprintf(stderr, "[macapps] dmg: streaming %s (%llu bytes) directly from DMG\n",
+                    st->pkgs.items[i], (unsigned long long)pnode.size);
+            n = henge_tl_import_pkg_node(vol, &pnode, dir, pkg_err, sizeof pkg_err);
+        } else {
+            char tmp[2048], why[512] = "";
+            snprintf(tmp, sizeof tmp, "%s/.macrunner_dmg_pkg_%d_%d.pkg", dir, (int)getpid(), i);
             unlink(tmp);
-            continue;
+            fprintf(stderr, "[macapps] dmg: extracting %s to import its package\n", st->pkgs.items[i]);
+            if (tl_volume_extract(vol, from, tmp, why, sizeof why) != 0) {
+                fprintf(stderr, "[macapps] dmg: could not extract %s: %s\n", st->pkgs.items[i], why);
+                snprintf(err, errlen, "Could not copy %s: %s", st->pkgs.items[i], why);
+                unlink(tmp);
+                continue;
+            }
+            n = henge_tl_import_pkg(tmp, dir, pkg_err, sizeof pkg_err);
+            unlink(tmp);
         }
-        char pkg_err[256] = "";
-        int n = henge_tl_import_pkg(tmp, dir, pkg_err, sizeof pkg_err);
-        unlink(tmp);
         fprintf(stderr, "[macapps] dmg: package %s -> %d (%s)\n", st->pkgs.items[i], n, pkg_err);
         if (n > 0) copied = n;
         else snprintf(err, errlen, "%s", pkg_err[0] ? pkg_err : "could not install the package in the disk image");
@@ -1906,6 +1917,9 @@ static int pkg_xml_extract_u64(const char *start, const char *end, const char *o
     return 1;
 }
 
+static int pkg_import_fp(FILE *fp, const char *dest_dir, int depth, int *out_payloads, int *out_entries,
+                         char *err, size_t errlen);
+
 /* Extracts one XAR .pkg (flat component package or product archive whose components are nested .pkg files). */
 static int pkg_import_file(const char *pkg_path, const char *dest_dir, int depth, int *out_payloads, int *out_entries,
                            char *err, size_t errlen) {
@@ -1918,6 +1932,75 @@ static int pkg_import_file(const char *pkg_path, const char *dest_dir, int depth
         tl_tar_set_err(err, errlen, "cannot open %s: %s", pkg_path, strerror(errno));
         return -1;
     }
+    return pkg_import_fp(fp, dest_dir, depth, out_payloads, out_entries, err, errlen);
+}
+
+typedef struct {
+    TlVolume *vol;
+    TlNode node;
+    uint64_t pos;
+} DmgPkgStream;
+
+static int dmg_pkg_read(void *cookie, char *buf, int n) {
+    DmgPkgStream *s = (DmgPkgStream *)cookie;
+    if (!s || n <= 0) return 0;
+    if (s->pos >= s->node.size) return 0;
+    uint64_t avail = s->node.size - s->pos;
+    size_t want = (uint64_t)n > avail ? (size_t)avail : (size_t)n;
+    ssize_t got = tl_volume_read(s->vol, &s->node, s->pos, buf, want);
+    if (got < 0) return -1;
+    s->pos += (uint64_t)got;
+    return (int)got;
+}
+
+static fpos_t dmg_pkg_seek(void *cookie, fpos_t offset, int whence) {
+    DmgPkgStream *s = (DmgPkgStream *)cookie;
+    if (!s) return -1;
+    int64_t next = 0;
+    if (whence == SEEK_SET) next = (int64_t)offset;
+    else if (whence == SEEK_CUR) next = (int64_t)s->pos + (int64_t)offset;
+    else if (whence == SEEK_END) next = (int64_t)s->node.size + (int64_t)offset;
+    else return -1;
+    if (next < 0) return -1;
+    s->pos = (uint64_t)next;
+    return (fpos_t)s->pos;
+}
+
+static int dmg_pkg_close(void *cookie) {
+    free(cookie);
+    return 0;
+}
+
+static int henge_tl_import_pkg_node(TlVolume *vol, const TlNode *node, const char *dest_dir, char *err, size_t errlen) {
+    if (!vol || !node || !dest_dir) {
+        tl_tar_set_err(err, errlen, "invalid dmg pkg arguments");
+        return -1;
+    }
+    DmgPkgStream *s = calloc(1, sizeof *s);
+    if (!s) {
+        tl_tar_set_err(err, errlen, "out of memory streaming .pkg from DMG");
+        return -1;
+    }
+    s->vol = vol;
+    s->node = *node;
+    FILE *fp = funopen(s, dmg_pkg_read, NULL, dmg_pkg_seek, dmg_pkg_close);
+    if (!fp) {
+        free(s);
+        tl_tar_set_err(err, errlen, "cannot open DMG .pkg stream");
+        return -1;
+    }
+    __atomic_store_n(&g_pkg_done, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pkg_total, node->size, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pkg_stage, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pkg_entries, 0, __ATOMIC_RELAXED);
+    int payloads = 0, entries = 0;
+    int rc = pkg_import_fp(fp, dest_dir, 0, &payloads, &entries, err, errlen);
+    if (rc != 0) return -1;
+    return entries > 0 ? 1 : 0;
+}
+
+static int pkg_import_fp(FILE *fp, const char *dest_dir, int depth, int *out_payloads, int *out_entries,
+                         char *err, size_t errlen) {
     uint8_t xhdr[28];
     if (fread(xhdr, 1, 28, fp) < 28 || memcmp(xhdr, "xar!", 4) != 0) {
         fclose(fp);
