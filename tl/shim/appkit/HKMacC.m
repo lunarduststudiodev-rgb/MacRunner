@@ -1016,10 +1016,20 @@ static id hk_ms_defaultLibBundle(id self, SEL c, NSBundle *b, NSError **err) {
 }
 static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError **err) {
-    fprintf(stderr, "[HKMetal] compile source begin (%lu chars)\n", (unsigned long)src.length);
-    id r = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, o, err) : nil;
-    hk_ms_report_library("newLibraryWithSource", r, r || !err ? nil : *err,
-                         [NSString stringWithFormat:@"(%lu chars)", (unsigned long)src.length]);
+    static dispatch_semaphore_t sem;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sem = dispatch_semaphore_create(2); });
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    id r = nil;
+    NSError *localErr = nil;
+    @autoreleasepool {
+        fprintf(stderr, "[HKMetal] compile source begin (%lu chars)\n", (unsigned long)src.length);
+        r = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, o, err ? &localErr : NULL) : nil;
+        hk_ms_report_library("newLibraryWithSource", r, r ? nil : localErr,
+                             [NSString stringWithFormat:@"(%lu chars)", (unsigned long)src.length]);
+    }
+    dispatch_semaphore_signal(sem);
+    if (err && localErr) *err = localErr;
     return r;
 }
 static int hk_ms_guest_caller(void *ra) { return tl_image_containing(ra) != NULL; }
