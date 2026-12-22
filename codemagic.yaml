@@ -1,0 +1,43 @@
+workflows:
+  build-macrunner-ipa:
+    name: Build MacRunner IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        MACRUNNER_IPA_OUT: $CM_BUILD_DIR/MacRunner.ipa
+    cache:
+      cache_paths:
+        - $HOME/.cargo
+        - $CM_BUILD_DIR/../Husk/build/ios-arm64/lib/libhusk_rppairing.a
+    scripts:
+      - name: Checkout Husk (StikJIT + rppairing)
+        script: |
+          if [ ! -d "$CM_BUILD_DIR/../Husk" ]; then
+            git clone --depth 1 https://github.com/Leviidev/Husk.git "$CM_BUILD_DIR/../Husk"
+          fi
+      - name: Install XcodeGen
+        script: |
+          brew install xcodegen
+      - name: Build Husk rppairing
+        script: |
+          if [ ! -f "$CM_BUILD_DIR/../Husk/build/ios-arm64/lib/libhusk_rppairing.a" ]; then
+            cd "$CM_BUILD_DIR/../Husk"
+            rustup target add aarch64-apple-ios
+            ./scripts/build_rppairing_ios.sh
+          fi
+      - name: Stage dependencies
+        script: |
+          export HUSK="$CM_BUILD_DIR/../Husk"
+          ./ios/scripts/fetch_deps.sh
+      - name: Stamp build number
+        script: |
+          BUILD_NUM="${PROJECT_BUILD_NUMBER:-100}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.0.${BUILD_NUM}" ios/MacRunner/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" ios/MacRunner/Info.plist
+      - name: Build MacRunner IPA
+        script: |
+          ./ios/scripts/package_ipa.sh
+    artifacts:
+      - MacRunner.ipa
