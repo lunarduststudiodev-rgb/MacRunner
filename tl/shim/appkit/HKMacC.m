@@ -1236,15 +1236,30 @@ static BOOL hk_ms_supportsBary(id self, SEL c) {
 typedef id (*HKNextDrawableFn)(id, SEL);
 static HKNextDrawableFn g_hk_oNextDrawable;
 static id hk_ms_nextDrawable(id self, SEL c) {
-    id d = g_hk_oNextDrawable ? g_hk_oNextDrawable(self, c) : nil;
-    if (d) {
-        CALayer *l = (CALayer *)self;
-        for (int i = 0; l && i < 32; i++, l = l.superlayer) {
-            if ([l.name isEqualToString:@"MacScreenStage"]) {
-                henge_tl_frame_tick();
-                break;
-            }
+    CAMetalLayer *ml = (CAMetalLayer *)self;
+    BOOL onStage = NO;
+    CALayer *l = ml;
+    for (int i = 0; l && i < 32; i++, l = l.superlayer) {
+        if ([l.name isEqualToString:@"MacScreenStage"]) {
+            onStage = YES;
+            break;
         }
+    }
+    if (onStage && (ml.drawableSize.width <= 0 || ml.drawableSize.height <= 0) &&
+        ml.bounds.size.width > 0 && ml.bounds.size.height > 0) {
+        CGFloat sc = ml.contentsScale > 0 ? ml.contentsScale : 1.0;
+        ml.drawableSize = CGSizeMake(ml.bounds.size.width * sc, ml.bounds.size.height * sc);
+    }
+    id d = g_hk_oNextDrawable ? g_hk_oNextDrawable(self, c) : nil;
+    if (onStage) {
+        static int logged = 0;
+        if (logged < 5) {
+            logged++;
+            fprintf(stderr, "[HKMetal] nextDrawable #%d ok=%d frame=%.0fx%.0f drawable=%.0fx%.0f scale=%.1f hidden=%d\n",
+                    logged, d != nil, ml.frame.size.width, ml.frame.size.height,
+                    ml.drawableSize.width, ml.drawableSize.height, ml.contentsScale, (int)ml.hidden);
+        }
+        if (d) henge_tl_frame_tick();
     }
     return d;
 }
@@ -1319,7 +1334,6 @@ static void hk_install_mac_metal_compat(void) {
             hk_ms_absorb_missing(BL);
             hk_ms_absorb_missing(RE);
             hk_ms_absorb_missing(SE);
-            hk_ms_absorb_missing([CAMetalLayer class]);
 
             Method m;
             if ((m = class_getInstanceMethod(D, @selector(newBufferWithLength:options:))))
