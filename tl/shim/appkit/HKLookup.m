@@ -84,8 +84,18 @@ void *hk_audio_component_find_next(void *inComponent, const void *inDesc);
 OSStatus hk_audio_unit_set_property(void *inUnit, uint32_t inID, uint32_t inScope, uint32_t inElement, const void *inData, uint32_t inDataSize);
 OSStatus hk_audio_unit_get_property(void *inUnit, uint32_t inID, uint32_t inScope, uint32_t inElement, void *outData, uint32_t *ioDataSize);
 
+/* Swift `if #available(macOS X, macCatalyst Y, *)` in zippered/macOS binaries calls this macOS-only entry point
+   which iOS's libswiftCore doesn't export. Report true so modern macOS code paths run. */
+static bool hk_swift_isOSVersionAtLeastOrVariant(bool useVariant, intptr_t major, intptr_t minor, intptr_t patch,
+                                                 intptr_t vMajor, intptr_t vMinor, intptr_t vPatch) {
+    (void)useVariant; (void)major; (void)minor; (void)patch; (void)vMajor; (void)vMinor; (void)vPatch;
+    return true;
+}
+
 void *hk_lookup(const char *install_name, const char *symbol) {
     if (!symbol || symbol[0] != '_') return NULL;
+    if (!strcmp(symbol, "_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF"))
+        return (void *)hk_swift_isOSVersionAtLeastOrVariant;
     /* Guest SecItem* calls use MacRunner's plist-backed Keychain to avoid -34018 on sideloaded builds
        without shadowing the host app's real Security.framework symbols. */
     if (!strcmp(symbol, "_SecItemAdd")) return (void *)hk_sec_item_add;

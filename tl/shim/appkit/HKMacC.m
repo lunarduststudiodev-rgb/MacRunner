@@ -901,6 +901,42 @@ static id hk_ms_newHeap(id self, SEL c, id d) NS_RETURNS_RETAINED;
 static id hk_ms_heapBuf(id self, SEL c, NSUInteger len, NSUInteger o) NS_RETURNS_RETAINED;
 static id hk_ms_heapTex(id self, SEL c, MTLTextureDescriptor *d) NS_RETURNS_RETAINED;
 
+/* Absorbs unknown macOS-only selectors sent to concrete iOS Metal classes (logs once, returns 0) while leaving
+   respondsToSelector: truthful for apps that check availability before calling. */
+@interface HKMetalSink : NSProxy
+@end
+@implementation HKMetalSink
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+    NSUInteger args = [[NSStringFromSelector(sel) componentsSeparatedByString:@":"] count] - 1;
+    NSString *types = [@"Q@:" stringByPaddingToLength:3 + args withString:@"Q" startingAtIndex:0];
+    return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
+}
+- (void)forwardInvocation:(NSInvocation *)inv {
+    static NSMutableSet<NSString *> *seen;
+    @synchronized (HKMetalSink.class) {
+        if (!seen) seen = [NSMutableSet new];
+        NSString *name = NSStringFromSelector(inv.selector);
+        if (![seen containsObject:name]) {
+            [seen addObject:name];
+            fprintf(stderr, "[HKMetal] absorbed macOS-only selector -%s\n", name.UTF8String ?: "?");
+        }
+    }
+    uint64_t zero = 0;
+    [inv setReturnValue:&zero];
+}
+@end
+
+static id hk_ms_forward_to_sink(id self, SEL _cmd, SEL sel) {
+    (void)self; (void)_cmd; (void)sel;
+    static HKMetalSink *sink;
+    if (!sink) sink = [HKMetalSink alloc];
+    return sink;
+}
+
+static void hk_ms_absorb_missing(Class c) {
+    if (c) class_addMethod(c, @selector(forwardingTargetForSelector:), (IMP)hk_ms_forward_to_sink, "@@::");
+}
+
 static void hk_ms_didModifyRange(id self, SEL c, NSRange r) { (void)self; (void)c; (void)r; }
 
 static id hk_ms_bufLen(id self, SEL c, NSUInteger len, NSUInteger o) {
@@ -1239,10 +1275,11 @@ static void hk_install_mac_metal_compat(void) {
                 else class_addMethod(BUF, dmrSel, (IMP)hk_ms_didModifyRange, "v@:{_NSRange=QQ}");
             }
 
-            Class BL = Nil, RE = Nil, SE = Nil;
+            Class BL = Nil, RE = Nil, SE = Nil, TEX = Nil, CB = Nil;
             id<MTLCommandQueue> q = [dev newCommandQueue];
             id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
             if (cb) {
+                CB = object_getClass(cb);
                 id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
                 if (bl) { BL = object_getClass(bl); [bl endEncoding]; }
 
@@ -1254,6 +1291,7 @@ static void hk_install_mac_metal_compat(void) {
                 td.storageMode = MTLStorageModePrivate;
                 id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
                 if (tex) {
+                    TEX = object_getClass(tex);
                     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
                     rp.colorAttachments[0].texture = tex;
                     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -1268,6 +1306,16 @@ static void hk_install_mac_metal_compat(void) {
                 }
                 [cb commit];
             }
+
+            hk_ms_absorb_missing(D);
+            hk_ms_absorb_missing(BUF);
+            hk_ms_absorb_missing(TEX);
+            hk_ms_absorb_missing(H);
+            hk_ms_absorb_missing(CB);
+            hk_ms_absorb_missing(BL);
+            hk_ms_absorb_missing(RE);
+            hk_ms_absorb_missing(SE);
+            hk_ms_absorb_missing([CAMetalLayer class]);
 
             Method m;
             if ((m = class_getInstanceMethod(D, @selector(newBufferWithLength:options:))))
