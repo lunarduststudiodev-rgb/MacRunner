@@ -1222,8 +1222,8 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
 
 /* ---- built-in macOS .pkg (XAR + pbzx/gzip + cpio) extractor ---- */
 
-static _Atomic uint64_t g_pkg_done, g_pkg_total, g_pkg_entries;
-static _Atomic int g_pkg_stage; /* 1: decompressing payload, 2: installing files */
+static uint64_t g_pkg_done, g_pkg_total, g_pkg_entries;
+static int g_pkg_stage; /* 1: decompressing payload, 2: installing files */
 
 void henge_tl_pkg_progress(uint64_t *done, uint64_t *total, int *stage, uint64_t *entries) {
     if (done) *done = __atomic_load_n(&g_pkg_done, __ATOMIC_RELAXED);
