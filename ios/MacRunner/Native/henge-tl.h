@@ -11,6 +11,7 @@ int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errl
 int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, size_t errlen);
 int henge_tl_import_pkg(const char *pkg_path, const char *dest_dir, char *err, size_t errlen);
 void henge_tl_tar_progress(unsigned long long *done, unsigned long long *total);
+void henge_tl_pkg_progress(uint64_t *done, uint64_t *total, int *stage, uint64_t *entries);
 void henge_tl_reset_cli_slots(void);
 
 /* On-device compatibility inspection report for a Mac .app or Mach-O binary. */

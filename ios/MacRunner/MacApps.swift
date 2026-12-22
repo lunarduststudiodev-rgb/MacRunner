@@ -195,6 +195,18 @@ final class MacAppsStore: ObservableObject {
         return docs.appendingPathComponent("Mac Apps", isDirectory: true)
     }
 
+    nonisolated private static func pkgBusyText(_ name: String) -> String {
+        var done: UInt64 = 0, total: UInt64 = 0, entries: UInt64 = 0
+        var stage: Int32 = 0
+        henge_tl_pkg_progress(&done, &total, &stage, &entries)
+        if stage == 2 { return L10n.format("Installing %@… %@ files", name, "\(entries)") }
+        if stage == 1 && total > 0 {
+            let pct = min(99, Int((Double(min(done, total)) / Double(total)) * 100.0))
+            return L10n.format("Importing %@… %@", name, "\(pct)%")
+        }
+        return L10n.format("Importing %@…", name)
+    }
+
     nonisolated static func isTarArchive(_ url: URL) -> Bool {
         let lower = url.lastPathComponent.lowercased()
         return lower.hasSuffix(".tar")
@@ -322,8 +334,20 @@ final class MacAppsStore: ObservableObject {
                 if copied <= 0 { trouble = String(cString: err) }
                 HengeLog.log("macapps", "\(url.lastPathComponent): \(copied) items copied\(copied <= 0 ? " (\(String(cString: err)))" : "")")
             } else if url.pathExtension.lowercased() == "pkg" {
+                HengeLog.log("macapps", "pkg \(url.lastPathComponent) import started")
+                let name = url.lastPathComponent
+                let poller = Task {
+                    while !Task.isCancelled {
+                        let text = Self.pkgBusyText(name)
+                        await MainActor.run {
+                            if !Task.isCancelled && self.busy != nil { self.busy = text }
+                        }
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                    }
+                }
                 var err = [CChar](repeating: 0, count: 512)
                 let extracted = henge_tl_import_pkg(url.path, folder.path, &err, err.count)
+                poller.cancel()
                 if extracted <= 0 { trouble = String(cString: err) }
                 HengeLog.log("macapps", "pkg \(url.lastPathComponent): \(extracted) entries extracted\(extracted <= 0 ? " (\(String(cString: err)))" : "")")
             } else {
@@ -361,9 +385,22 @@ final class MacAppsStore: ObservableObject {
                 if copied <= 0 { trouble = String(cString: err) }
                 HengeLog.log("macapps", "store dmg \(file.lastPathComponent): \(copied) items copied")
             } else if ext == "pkg" {
+                HengeLog.log("macapps", "store pkg \(file.lastPathComponent) import started")
+                let name = file.lastPathComponent
+                let poller = Task {
+                    while !Task.isCancelled {
+                        let text = MacAppsStore.pkgBusyText(name)
+                        await MainActor.run {
+                            if !Task.isCancelled && self.busy != nil { self.busy = text }
+                        }
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                    }
+                }
                 var err = [CChar](repeating: 0, count: 512)
                 let extracted = henge_tl_import_pkg(file.path, folder.path, &err, err.count)
+                poller.cancel()
                 if extracted <= 0 { trouble = String(cString: err) }
+                HengeLog.log("macapps", "store pkg \(file.lastPathComponent): \(extracted) entries extracted\(extracted <= 0 ? " (\(String(cString: err)))" : "")")
             } else if MacAppsStore.isTarArchive(file) {
                 var err = [CChar](repeating: 0, count: 512)
                 let n = henge_tl_import_tar(file.path, folder.path, &err, err.count)

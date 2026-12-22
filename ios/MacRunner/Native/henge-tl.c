@@ -1222,6 +1222,18 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
 
 /* ---- built-in macOS .pkg (XAR + pbzx/gzip + cpio) extractor ---- */
 
+static _Atomic uint64_t g_pkg_done, g_pkg_total, g_pkg_entries;
+static _Atomic int g_pkg_stage; /* 1: decompressing payload, 2: installing files */
+
+void henge_tl_pkg_progress(uint64_t *done, uint64_t *total, int *stage, uint64_t *entries) {
+    if (done) *done = __atomic_load_n(&g_pkg_done, __ATOMIC_RELAXED);
+    if (total) *total = __atomic_load_n(&g_pkg_total, __ATOMIC_RELAXED);
+    if (stage) *stage = __atomic_load_n(&g_pkg_stage, __ATOMIC_RELAXED);
+    if (entries) *entries = __atomic_load_n(&g_pkg_entries, __ATOMIC_RELAXED);
+}
+static void pkg_progress_add(uint64_t n) { __atomic_fetch_add(&g_pkg_done, n, __ATOMIC_RELAXED); }
+static void pkg_progress_entry(void) { __atomic_fetch_add(&g_pkg_entries, 1, __ATOMIC_RELAXED); }
+
 static uint16_t pkg_be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 static uint32_t pkg_be32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 static uint64_t pkg_be64(const uint8_t *p) { return ((uint64_t)pkg_be32(p) << 32) | pkg_be32(p + 4); }
@@ -1313,6 +1325,7 @@ static int pkg_extract_cpio_file(FILE *cpio, const char *dest_dir, int *out_entr
             tl_tar_mkdirs_under(dest_dir, use_rel, 0755);
             if (filesize + data_pad > 0) fseeko(cpio, (off_t)(filesize + data_pad), SEEK_CUR);
             (*out_entries)++;
+            pkg_progress_entry();
         } else if (ftype == S_IFLNK && filesize < PATH_MAX) {
             char target[PATH_MAX];
             if (fread(target, 1, (size_t)filesize, cpio) < (size_t)filesize) { rc = -1; break; }
@@ -1324,6 +1337,7 @@ static int pkg_extract_cpio_file(FILE *cpio, const char *dest_dir, int *out_entr
             unlink(full);
             symlink(target, full);
             (*out_entries)++;
+            pkg_progress_entry();
         } else if (ftype == S_IFREG) {
             char parent[PATH_MAX];
             tl_tar_parent(use_rel, parent, sizeof parent);
@@ -1347,6 +1361,7 @@ static int pkg_extract_cpio_file(FILE *cpio, const char *dest_dir, int *out_entr
             if (rc != 0) break;
             if (data_pad) fseeko(cpio, (off_t)data_pad, SEEK_CUR);
             (*out_entries)++;
+            pkg_progress_entry();
         } else {
             if (filesize + data_pad > 0) fseeko(cpio, (off_t)(filesize + data_pad), SEEK_CUR);
         }
@@ -1365,6 +1380,7 @@ static int pkg_copy_range(FILE *src, uint64_t offset, uint64_t length, FILE *dst
         size_t chunk = rem > 256 * 1024 ? 256 * 1024 : (size_t)rem;
         size_t got = fread(buf, 1, chunk, src);
         if (got == 0 || fwrite(buf, 1, got, dst) < got) { rc = -1; break; }
+        pkg_progress_add(got);
         rem -= got;
     }
     free(buf);
@@ -1386,6 +1402,7 @@ static int pkg_decompress_stream(FILE *src, uint64_t offset, uint64_t length, in
         size_t chunk = rem > 65536 ? 65536 : (size_t)rem;
         size_t got = fread(inbuf, 1, chunk, src);
         if (got == 0) { rc = -1; break; }
+        pkg_progress_add(got);
         rem -= got;
         zs.next_in = inbuf;
         zs.avail_in = (uInt)got;
@@ -1429,6 +1446,7 @@ static int pkg_decode_payload_to_cpio(FILE *pkg, uint64_t offset, uint64_t lengt
             uint8_t *inbuf = malloc((size_t)comp_sz);
             if (!inbuf) { rc = -1; break; }
             if (fread(inbuf, 1, (size_t)comp_sz, pkg) < (size_t)comp_sz) { free(inbuf); rc = -1; break; }
+            pkg_progress_add(16 + comp_sz);
             consumed += comp_sz;
             if (comp_sz == uncomp_sz && !(comp_sz >= 6 && inbuf[0] == 0xfd && inbuf[1] == '7' && inbuf[2] == 'z' && inbuf[3] == 'X' && inbuf[4] == 'Z')) {
                 if (fwrite(inbuf, 1, (size_t)comp_sz, cpio_out) < (size_t)comp_sz) rc = -1;
@@ -1532,31 +1550,48 @@ static int pkg_import_file(const char *pkg_path, const char *dest_dir, int depth
     uint64_t heap_start = (uint64_t)hdr_size + toc_comp;
     int payloads = 0, entries = 0, failures = 0, nested_seq = 0;
     char last_fail[256] = "";
-    const char *scan = toc;
-    while ((scan = strstr(scan, "<name>")) != NULL) {
-        const char *name_start = scan + 6;
-        const char *name_end = strstr(name_start, "</name>");
-        if (!name_end) break;
+    /* Walk <data> blocks rather than <name> text: newer XAR TOCs repeat a file's <name> (and wrap <ea> names),
+       which previously extracted each Payload multiple times. Each payload file has exactly one <data> block. */
+    const char *p = toc;
+    const char *file_start = NULL;
+    while (p && *p) {
+        const char *next_file = strstr(p, "<file");
+        const char *next_data = strstr(p, "<data>");
+        if (!next_data) break;
+        if (next_file && next_file < next_data) {
+            file_start = next_file;
+            p = next_file + 5;
+            continue;
+        }
+        const char *data_tag = next_data;
+        const char *data_end = strstr(data_tag + 6, "</data>");
+        if (!data_end) break;
+        const char *file_end = strstr(data_end, "</file>");
+        p = data_end + 7;
+        if (!file_start || !file_end) continue;
+        const char *name_start = NULL, *name_end = NULL;
+        int in_ea = 0;
+        for (const char *q = file_start; q < file_end; ) {
+            const char *lt = memchr(q, '<', (size_t)(file_end - q));
+            if (!lt) break;
+            if (strncmp(lt, "<ea", 3) == 0) { in_ea++; q = lt + 3; continue; }
+            if (strncmp(lt, "</ea", 4) == 0) { if (in_ea > 0) in_ea--; q = lt + 4; continue; }
+            if (in_ea == 0 && strncmp(lt, "<name>", 6) == 0) {
+                const char *ne = strstr(lt + 6, "</name>");
+                if (ne && ne < file_end) { name_start = lt + 6; name_end = ne; }
+                break;
+            }
+            q = lt + 1;
+        }
+        if (!name_start || !name_end) continue;
         size_t nlen = (size_t)(name_end - name_start);
         int is_payload = (nlen == 7 && memcmp(name_start, "Payload", 7) == 0);
         int is_pkg = (depth < 4 && nlen > 4 && memcmp(name_start + nlen - 4, ".pkg", 4) == 0);
-        const char *next = name_end + 7;
-        if (!is_payload && !is_pkg) { scan = next; continue; }
-        const char *file_end = strstr(name_end, "</file>");
-        if (!file_end) { scan = next; continue; }
-        const char *type_tag = strstr(name_end, "<type>");
-        if (type_tag && type_tag < file_end && strncmp(type_tag, "<type>file</type>", 17) != 0) {
-            scan = next;
-            continue;
-        }
-        const char *data_tag = strstr(name_end, "<data>");
+        if (!is_payload && !is_pkg) continue;
         uint64_t off = 0, len = 0;
-        if (!data_tag || data_tag >= file_end ||
-            !pkg_xml_extract_u64(data_tag, file_end, "<offset>", &off) ||
-            !pkg_xml_extract_u64(data_tag, file_end, "<length>", &len) || len == 0) {
-            scan = next;
+        if (!pkg_xml_extract_u64(data_tag, data_end, "<offset>", &off) ||
+            !pkg_xml_extract_u64(data_tag, data_end, "<length>", &len) || len == 0)
             continue;
-        }
         if (is_payload) {
             payloads++;
             char payload_fail[256] = "";
@@ -1564,9 +1599,11 @@ static int pkg_import_file(const char *pkg_path, const char *dest_dir, int depth
             snprintf(tmp_path, sizeof tmp_path, "%s/.macrunner_pkg_%d_%d.cpio", dest_dir, (int)getpid(), payloads);
             FILE *cpio_tmp = fopen(tmp_path, "w+b");
             if (cpio_tmp) {
+                __atomic_store_n(&g_pkg_stage, 1, __ATOMIC_RELAXED);
                 if (pkg_decode_payload_to_cpio(fp, heap_start + off, len, cpio_tmp, payload_fail, sizeof payload_fail) == 0) {
                     fflush(cpio_tmp);
                     rewind(cpio_tmp);
+                    __atomic_store_n(&g_pkg_stage, 2, __ATOMIC_RELAXED);
                     if (pkg_extract_cpio_file(cpio_tmp, dest_dir, &entries, payload_fail, sizeof payload_fail) != 0)
                         failures++;
                 } else {
@@ -1637,7 +1674,6 @@ static int pkg_import_file(const char *pkg_path, const char *dest_dir, int depth
             unlink(raw_path);
             unlink(xar_path);
         }
-        scan = next;
     }
 
     free(toc);
@@ -1679,13 +1715,20 @@ int henge_tl_import_pkg(const char *pkg_path, const char *dest_dir, char *err, s
     }
     __atomic_store_n(&g_tl_tar_total, (unsigned long long)st.st_size, __ATOMIC_RELAXED);
     __atomic_store_n(&g_tl_tar_done, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pkg_total, (uint64_t)st.st_size, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pkg_done, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pkg_entries, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pkg_stage, 1, __ATOMIC_RELAXED);
     int payloads = 0, entries = 0;
     char local_err[256] = "";
     if (pkg_import_file(pkg_path, dest_dir, 0, &payloads, &entries, local_err, sizeof local_err) != 0) {
+        __atomic_store_n(&g_pkg_stage, 0, __ATOMIC_RELAXED);
         tl_tar_set_err(err, errlen, "%s", local_err[0] ? local_err : "cannot extract .pkg installer");
         return -1;
     }
     __atomic_store_n(&g_tl_tar_done, (unsigned long long)st.st_size, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pkg_done, (uint64_t)st.st_size, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pkg_stage, 0, __ATOMIC_RELAXED);
     return entries > 0 ? entries : 1;
 }
 
