@@ -211,10 +211,23 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
         host.processes_as_threads = 1;
         host.process_started = process_started;
         host.image_linked = image_linked;
-        if ((app_path && strcasestr(app_path, "cyberpunk")) || strcasestr(info.executable, "cyberpunk")) {
+        BOOL needsChromiumHighHold = NO;
+        if (app_path) {
+            NSString *fwDir = [@(app_path) stringByAppendingPathComponent:@"Contents/Frameworks"];
+            NSArray<NSString *> *fws = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:fwDir error:nil];
+            for (NSString *fw in fws) {
+                if ([fw localizedCaseInsensitiveContainsString:@"Electron"] ||
+                    [fw localizedCaseInsensitiveContainsString:@"Chromium"] ||
+                    [fw localizedCaseInsensitiveContainsString:@"CEF"]) {
+                    needsChromiumHighHold = YES;
+                    break;
+                }
+            }
+        }
+        if (!needsChromiumHighHold) {
             henge_ios_release_high_hold();
             host.high_rooms = 0;
-            fprintf(stderr, "henge: tl: released high hold for Cyberpunk (direct kernel mmap)\n");
+            fprintf(stderr, "henge: tl: released 62 GB Chromium high hold (non-Chromium app)\n");
         } else {
             host.high_rooms = henge_ios_take_high_room(host.high_room, host.high_room_bytes); /* Chromium's large reservations */
         }
