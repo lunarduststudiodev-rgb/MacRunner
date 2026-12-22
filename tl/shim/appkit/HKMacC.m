@@ -28,6 +28,11 @@ static void hk_install_mac_metal_compat(void);
 #include <spawn.h>
 #include <stdatomic.h>
 
+/* Frames presented by guest apps (Metal drawables and OpenGL flushes); read by the in-app FPS overlay. */
+static _Atomic uint64_t g_hk_frame_count;
+void henge_tl_frame_tick(void) { atomic_fetch_add_explicit(&g_hk_frame_count, 1, memory_order_relaxed); }
+uint64_t henge_tl_frame_count(void) { return atomic_load_explicit(&g_hk_frame_count, memory_order_relaxed); }
+
 #define HK_FN(ret, name, args) \
     ret hk_##name args __asm__("_" #name); \
     ret hk_##name args
@@ -845,6 +850,12 @@ static BOOL hk_ms_no(id self, SEL _cmd) { return NO; }
 static void hk_ms_nop(id self, SEL _cmd) {}
 static void hk_ms_nop1(id self, SEL _cmd, id a) {}
 static void hk_ms_nopB(id self, SEL _cmd, BOOL a) {}
+/* MTLDevice's concurrent-compilation switch is macOS-only in practice; iOS has no such property. */
+static void hk_ms_setMaximize(id self, SEL _cmd, BOOL on) {
+    static _Atomic int said;
+    if (atomic_fetch_add(&said, 1) == 0)
+        fprintf(stderr, "[HKMetal] guest setShouldMaximizeConcurrentCompilation:%d ignored (macOS-only)\n", (int)on);
+}
 static void hk_ms_nopRange(id self, SEL _cmd, NSRange r) {}
 static void hk_ms_nopU(id self, SEL _cmd, unsigned int u) {}
 static void hk_ms_nopSync3(id self, SEL _cmd, id t, NSUInteger slice, NSUInteger level) {}
@@ -1157,6 +1168,15 @@ static BOOL hk_ms_supportsBary(id self, SEL c) {
     return NO;
 }
 
+/* Count each Metal drawable handed to a layer as one presented frame. */
+typedef id (*HKNextDrawableFn)(id, SEL);
+static HKNextDrawableFn g_hk_oNextDrawable;
+static id hk_ms_nextDrawable(id self, SEL c) {
+    id d = g_hk_oNextDrawable ? g_hk_oNextDrawable(self, c) : nil;
+    if (d) henge_tl_frame_tick();
+    return d;
+}
+
 static void hk_install_mac_metal_compat(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1280,6 +1300,8 @@ static void hk_install_mac_metal_compat(void) {
             hk_ms_add(D, NSSelectorFromString(@"headless"), (IMP)hk_ms_no, "B@:");
             hk_ms_add(D, NSSelectorFromString(@"isLowPower"), (IMP)hk_ms_no, "B@:");
             hk_ms_add(D, NSSelectorFromString(@"isRemovable"), (IMP)hk_ms_no, "B@:");
+            hk_ms_add(D, NSSelectorFromString(@"setShouldMaximizeConcurrentCompilation:"), (IMP)hk_ms_setMaximize, "v@:B");
+            hk_ms_add(D, NSSelectorFromString(@"shouldMaximizeConcurrentCompilation"), (IMP)hk_ms_no, "B@:");
             hk_ms_add(B, NSSelectorFromString(@"didModifyRange:"), (IMP)hk_ms_nopRange, "v@:{_NSRange=QQ}");
             hk_ms_add(BL, NSSelectorFromString(@"synchronizeResource:"), (IMP)hk_ms_nop1, "v@:@");
             hk_ms_add(BL, NSSelectorFromString(@"synchronizeTexture:slice:level:"), (IMP)hk_ms_nopSync3, "v@:@QQ");
@@ -1287,6 +1309,10 @@ static void hk_install_mac_metal_compat(void) {
             hk_ms_add(SE, NSSelectorFromString(@"textureBarrier"), (IMP)hk_ms_textureBarrier, "v@:");
 
             Class L = CAMetalLayer.class, CL = CALayer.class;
+            if ((m = class_getInstanceMethod(L, NSSelectorFromString(@"nextDrawable"))) && !g_hk_oNextDrawable) {
+                g_hk_oNextDrawable = (HKNextDrawableFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_nextDrawable);
+            }
             hk_ms_add(L, NSSelectorFromString(@"setDisplaySyncEnabled:"), (IMP)hk_ms_nopB, "v@:B");
             hk_ms_add(L, NSSelectorFromString(@"displaySyncEnabled"), (IMP)hk_ms_no, "B@:");
             hk_ms_add(L, NSSelectorFromString(@"setWantsExtendedDynamicRangeContent:"), (IMP)hk_ms_nopB, "v@:B");

@@ -16,6 +16,10 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 
+/* Frames presented by guest apps (Metal drawables and OpenGL flushes), for MacRunner's FPS counter. */
+void henge_tl_frame_tick(void);
+uint64_t henge_tl_frame_count(void);
+
 /* ---- AppKit's geometry and basic types (on iOS Foundation lacks the NS names) ---- */
 #if !TARGET_OS_OSX
 typedef CGPoint NSPoint;

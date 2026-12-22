@@ -919,6 +919,42 @@ final class MacScreenHub {
     weak var view: MacScreenUIView?
 }
 
+/// Samples guest frames presented per second (Metal drawables and OpenGL flushes) for the FPS overlay.
+final class MacAppFPS: ObservableObject {
+    @Published var fps = 0
+    private var timer: Timer?
+    private var lastCount: UInt64 = 0
+    private var lastTime: CFTimeInterval = 0
+
+    func setActive(_ on: Bool) {
+        if on {
+            guard timer == nil else { return }
+            lastCount = henge_tl_frame_count()
+            lastTime = CACurrentMediaTime()
+            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.sample() }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        } else {
+            timer?.invalidate()
+            timer = nil
+            fps = 0
+        }
+    }
+
+    private func sample() {
+        let now = CACurrentMediaTime()
+        let count = henge_tl_frame_count()
+        let dt = now - lastTime
+        guard dt >= 0.1 else { return }
+        let delta = count >= lastCount ? count - lastCount : 0
+        fps = Int((Double(delta) / dt).rounded())
+        lastCount = count
+        lastTime = now
+    }
+
+    deinit { timer?.invalidate() }
+}
+
 /// The full-screen place a windowed Mac app runs in: loads it, enters its main, shows its windows.
 struct MacAppScreen: View {
     let app: MacApp
@@ -936,6 +972,8 @@ struct MacAppScreen: View {
     @AppStorage("henge.tl.resW") private var resW = 0
     @AppStorage("henge.tl.resH") private var resH = 0
     @AppStorage("henge.tl.resRetina") private var resRetina = false
+    @AppStorage("henge.tl.showFPS") private var showFPS = false
+    @StateObject private var fpsMeter = MacAppFPS()
 
     private static func activeDisplayScreen() -> UIScreen {
         for scene in UIApplication.shared.connectedScenes {
@@ -1052,6 +1090,16 @@ struct MacAppScreen: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel(L10n.text("Keyboard"))
                             Button {
+                                showFPS.toggle()
+                            } label: {
+                                Image(systemName: "speedometer")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(showFPS ? Color.green : Color.white.opacity(0.9))
+                                    .frame(width: 38, height: 38).background(.black.opacity(0.55), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.text(showFPS ? "Hide FPS Counter" : "Show FPS Counter"))
+                            Button {
                                 withAnimation(.easeInOut(duration: 0.2)) { hudHidden = true }
                             } label: {
                                 Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium)).foregroundStyle(.white.opacity(0.85))
@@ -1066,6 +1114,24 @@ struct MacAppScreen: View {
                 .padding(.trailing, 18)
                 .padding(.bottom, 18)
                 .zIndex(100)
+            }
+            if showFPS {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(fpsMeter.fps >= 30 ? Color.green : (fpsMeter.fps > 0 ? Color.yellow : Color.gray))
+                        .frame(width: 6, height: 6)
+                    Text("\(fpsMeter.fps) FPS")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.6), in: Capsule())
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.leading, 14)
+                .padding(.top, 14)
+                .allowsHitTesting(false)
+                .zIndex(101)
             }
             if let loadFailure {
                 ZStack {
@@ -1096,7 +1162,12 @@ struct MacAppScreen: View {
         }
         .statusBarHidden(!isMinimized)
         .task { await start() }
-        .onDisappear { PointerLock.set(false) }
+        .onAppear { fpsMeter.setActive(showFPS) }
+        .onChange(of: showFPS) { _, on in fpsMeter.setActive(on) }
+        .onDisappear {
+            PointerLock.set(false)
+            fpsMeter.setActive(false)
+        }
     }
 
     private func start() async {

@@ -215,7 +215,7 @@ struct MacRunnerShellView: View {
         .fileImporter(
             isPresented: $picking,
             allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .gzip, .bz2, .data]
-                + ["tar", "tgz", "tbz2"].compactMap { UTType(filenameExtension: $0) }
+                + ["tar", "tgz", "tbz2", "pkg"].compactMap { UTType(filenameExtension: $0) }
         ) { result in
             if case let .success(url) = result {
                 store.bring(in: url)
@@ -665,7 +665,7 @@ struct MacRunnerShellView: View {
                         Text(store.apps.isEmpty ? "No Imported Apps" : "No Matching Apps")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(p.textPrimary)
-                        Text("Import a .dmg, .app, .tar.gz, .tar.bz2, or ARM64 binary from Files.")
+                        Text("Import a .dmg, .pkg, .app, .tar.gz, .tar.bz2, or ARM64 binary from Files.")
                             .font(.system(size: 13))
                             .foregroundStyle(p.textSecondary)
                             .multilineTextAlignment(.center)
@@ -760,7 +760,7 @@ struct MacRunnerShellView: View {
             Text("Select a Mac App")
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(p.textPrimary)
-            Text("Choose an app from the library or tap + to import a .dmg, .app, or .tar.gz archive.")
+            Text("Choose an app from the library or tap + to import a .dmg, .pkg, .app, or .tar.gz archive.")
                 .font(.system(size: 14))
                 .foregroundStyle(p.textSecondary)
                 .multilineTextAlignment(.center)
@@ -1652,6 +1652,7 @@ private struct M3RAMPanelView: View {
 private struct M3SettingsPanelView: View {
     let p: M3Palette
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
+    @AppStorage("henge.tl.showFPS") private var showFPS = false
     @State private var shareItem: M3ShareLogItem?
     @State private var copiedLog = false
     @State private var shareErrorMessage: String?
@@ -1688,6 +1689,27 @@ private struct M3SettingsPanelView: View {
                     .background(p.surfaceHigh, in: Capsule())
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(p.outline, lineWidth: 1))
+                }
+                .padding(20)
+                .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
+
+                // Overlay card
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Display")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                    Toggle(isOn: $showFPS) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Show FPS Counter")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(p.textPrimary)
+                            Text("Shows the running Mac app's frame rate in the top-left corner")
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.textSecondary)
+                        }
+                    }
+                    .tint(p.primary)
                 }
                 .padding(20)
                 .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))

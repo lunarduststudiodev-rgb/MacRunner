@@ -1355,14 +1355,66 @@ static int pkg_extract_cpio_file(FILE *cpio, const char *dest_dir, int *out_entr
     return rc;
 }
 
+static int pkg_copy_range(FILE *src, uint64_t offset, uint64_t length, FILE *dst) {
+    if (fseeko(src, (off_t)offset, SEEK_SET) != 0) return -1;
+    unsigned char *buf = malloc(256 * 1024);
+    if (!buf) return -1;
+    int rc = 0;
+    uint64_t rem = length;
+    while (rem > 0) {
+        size_t chunk = rem > 256 * 1024 ? 256 * 1024 : (size_t)rem;
+        size_t got = fread(buf, 1, chunk, src);
+        if (got == 0 || fwrite(buf, 1, got, dst) < got) { rc = -1; break; }
+        rem -= got;
+    }
+    free(buf);
+    return rc;
+}
+
+/* Inflates a gzip or zlib stream (window_bits 15+16 for gzip, 15+32 to auto-detect). */
+static int pkg_decompress_stream(FILE *src, uint64_t offset, uint64_t length, int window_bits, FILE *dst,
+                                 char *err, size_t errlen) {
+    if (fseeko(src, (off_t)offset, SEEK_SET) != 0) return -1;
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (inflateInit2(&zs, window_bits) != Z_OK) return -1;
+    uint8_t *inbuf = malloc(65536), *outbuf = malloc(256 * 1024);
+    if (!inbuf || !outbuf) { free(inbuf); free(outbuf); inflateEnd(&zs); return -1; }
+    uint64_t rem = length;
+    int rc = 0;
+    while (rem > 0) {
+        size_t chunk = rem > 65536 ? 65536 : (size_t)rem;
+        size_t got = fread(inbuf, 1, chunk, src);
+        if (got == 0) { rc = -1; break; }
+        rem -= got;
+        zs.next_in = inbuf;
+        zs.avail_in = (uInt)got;
+        while (zs.avail_in > 0) {
+            zs.next_out = outbuf;
+            zs.avail_out = 256 * 1024;
+            int zrc = inflate(&zs, Z_NO_FLUSH);
+            size_t produced = (256 * 1024) - zs.avail_out;
+            if (produced > 0 && fwrite(outbuf, 1, produced, dst) < produced) { rc = -1; break; }
+            if (zrc == Z_STREAM_END) { rem = 0; break; }
+            if (zrc != Z_OK) { rc = -1; break; }
+        }
+        if (rc != 0) break;
+    }
+    free(inbuf);
+    free(outbuf);
+    inflateEnd(&zs);
+    if (rc != 0) tl_tar_set_err(err, errlen, "failed to decompress compressed pkg payload");
+    return rc;
+}
+
 static int pkg_decode_payload_to_cpio(FILE *pkg, uint64_t offset, uint64_t length, FILE *cpio_out, char *err, size_t errlen) {
     if (fseeko(pkg, (off_t)offset, SEEK_SET) != 0) return -1;
-    unsigned char magic[4] = {0};
-    if (length < 4 || fread(magic, 1, 4, pkg) < 4) return -1;
+    unsigned char magic[6] = {0};
+    if (length < 6 || fread(magic, 1, 6, pkg) < 6) return -1;
 
     if (memcmp(magic, "pbzx", 4) == 0) {
         unsigned char flags_buf[8];
-        if (length < 12 || fread(flags_buf, 1, 8, pkg) < 8) return -1;
+        if (fseeko(pkg, (off_t)(offset + 4), SEEK_SET) != 0 || length < 12 || fread(flags_buf, 1, 8, pkg) < 8) return -1;
         uint64_t consumed = 12;
         uint8_t *outbuf = malloc(256 * 1024);
         if (!outbuf) return -1;
@@ -1373,7 +1425,7 @@ static int pkg_decode_payload_to_cpio(FILE *pkg, uint64_t offset, uint64_t lengt
             consumed += 16;
             uint64_t uncomp_sz = pkg_be64(chdr);
             uint64_t comp_sz = pkg_be64(chdr + 8);
-            if (comp_sz == 0 || consumed + comp_sz > length) break;
+            if (comp_sz == 0 || consumed + comp_sz > length) { rc = -1; break; }
             uint8_t *inbuf = malloc((size_t)comp_sz);
             if (!inbuf) { rc = -1; break; }
             if (fread(inbuf, 1, (size_t)comp_sz, pkg) < (size_t)comp_sz) { free(inbuf); rc = -1; break; }
@@ -1408,39 +1460,12 @@ static int pkg_decode_payload_to_cpio(FILE *pkg, uint64_t offset, uint64_t lengt
         return rc;
     }
 
-    if (magic[0] == 0x1f && magic[1] == 0x8b) {
-        if (fseeko(pkg, (off_t)offset, SEEK_SET) != 0) return -1;
-        z_stream zs;
-        memset(&zs, 0, sizeof zs);
-        if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) return -1;
-        uint8_t *inbuf = malloc(65536), *outbuf = malloc(256 * 1024);
-        if (!inbuf || !outbuf) { free(inbuf); free(outbuf); inflateEnd(&zs); return -1; }
-        uint64_t rem = length;
-        int rc = 0;
-        while (rem > 0) {
-            size_t chunk = rem > 65536 ? 65536 : (size_t)rem;
-            size_t got = fread(inbuf, 1, chunk, pkg);
-            if (got == 0) { rc = -1; break; }
-            rem -= got;
-            zs.next_in = inbuf;
-            zs.avail_in = (uInt)got;
-            while (zs.avail_in > 0) {
-                zs.next_out = outbuf;
-                zs.avail_out = 256 * 1024;
-                int zrc = inflate(&zs, Z_NO_FLUSH);
-                size_t produced = (256 * 1024) - zs.avail_out;
-                if (produced > 0 && fwrite(outbuf, 1, produced, cpio_out) < produced) { rc = -1; break; }
-                if (zrc == Z_STREAM_END) { rem = 0; break; }
-                if (zrc != Z_OK) { rc = -1; break; }
-            }
-            if (rc != 0) break;
-        }
-        free(inbuf);
-        free(outbuf);
-        inflateEnd(&zs);
-        if (rc != 0) tl_tar_set_err(err, errlen, "failed to decompress gzip pkg payload");
-        return rc;
-    }
+    if (memcmp(magic, "070701", 6) == 0 || memcmp(magic, "070702", 6) == 0 || memcmp(magic, "070707", 6) == 0)
+        return pkg_copy_range(pkg, offset, length, cpio_out);
+
+    if ((magic[0] == 0x1f && magic[1] == 0x8b) ||
+        (magic[0] == 0x78 && (magic[1] == 0x01 || magic[1] == 0x9c || magic[1] == 0xda)))
+        return pkg_decompress_stream(pkg, offset, length, 15 + 32, cpio_out, err, errlen);
 
     tl_tar_set_err(err, errlen, "unsupported pkg payload compression");
     return -1;
@@ -1457,19 +1482,13 @@ static int pkg_xml_extract_u64(const char *start, const char *end, const char *o
     return 1;
 }
 
-int henge_tl_import_pkg(const char *pkg_path, const char *dest_dir, char *err, size_t errlen) {
-    if (!pkg_path || !dest_dir) {
-        tl_tar_set_err(err, errlen, "invalid pkg arguments");
+/* Extracts one XAR .pkg (flat component package or product archive whose components are nested .pkg files). */
+static int pkg_import_file(const char *pkg_path, const char *dest_dir, int depth, int *out_payloads, int *out_entries,
+                           char *err, size_t errlen) {
+    if (depth > 4) {
+        tl_tar_set_err(err, errlen, "pkg nesting is too deep");
         return -1;
     }
-    struct stat st;
-    if (stat(pkg_path, &st) != 0) {
-        tl_tar_set_err(err, errlen, "cannot stat %s: %s", pkg_path, strerror(errno));
-        return -1;
-    }
-    __atomic_store_n(&g_tl_tar_total, (unsigned long long)st.st_size, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_tl_tar_done, 0, __ATOMIC_RELAXED);
-
     FILE *fp = fopen(pkg_path, "rb");
     if (!fp) {
         tl_tar_set_err(err, errlen, "cannot open %s: %s", pkg_path, strerror(errno));
@@ -1511,43 +1530,151 @@ int henge_tl_import_pkg(const char *pkg_path, const char *dest_dir, char *err, s
     free(zbuf);
 
     uint64_t heap_start = (uint64_t)hdr_size + toc_comp;
-    int total_entries = 0, payloads_found = 0;
+    int payloads = 0, entries = 0, failures = 0, nested_seq = 0;
+    char last_fail[256] = "";
     const char *scan = toc;
-    while ((scan = strstr(scan, "<name>Payload</name>")) != NULL) {
-        const char *file_end = strstr(scan, "</file>");
-        if (!file_end) break;
-        const char *data_tag = strstr(scan, "<data>");
-        if (data_tag && data_tag < file_end) {
-            uint64_t off = 0, len = 0;
-            if (pkg_xml_extract_u64(data_tag, file_end, "<offset>", &off) &&
-                pkg_xml_extract_u64(data_tag, file_end, "<length>", &len) && len > 0) {
-                payloads_found++;
-                char tmp_path[PATH_MAX];
-                snprintf(tmp_path, sizeof tmp_path, "%s/.macrunner_pkg_%d.cpio", dest_dir, payloads_found);
-                FILE *cpio_tmp = fopen(tmp_path, "w+b");
-                if (cpio_tmp) {
-                    if (pkg_decode_payload_to_cpio(fp, heap_start + off, len, cpio_tmp, err, errlen) == 0) {
-                        fflush(cpio_tmp);
-                        rewind(cpio_tmp);
-                        pkg_extract_cpio_file(cpio_tmp, dest_dir, &total_entries, err, errlen);
-                    }
-                    fclose(cpio_tmp);
-                    unlink(tmp_path);
-                }
-                __atomic_store_n(&g_tl_tar_done, (unsigned long long)(heap_start + off + len), __ATOMIC_RELAXED);
-            }
+    while ((scan = strstr(scan, "<name>")) != NULL) {
+        const char *name_start = scan + 6;
+        const char *name_end = strstr(name_start, "</name>");
+        if (!name_end) break;
+        size_t nlen = (size_t)(name_end - name_start);
+        int is_payload = (nlen == 7 && memcmp(name_start, "Payload", 7) == 0);
+        int is_pkg = (depth < 4 && nlen > 4 && memcmp(name_start + nlen - 4, ".pkg", 4) == 0);
+        const char *next = name_end + 7;
+        if (!is_payload && !is_pkg) { scan = next; continue; }
+        const char *file_end = strstr(name_end, "</file>");
+        if (!file_end) { scan = next; continue; }
+        const char *type_tag = strstr(name_end, "<type>");
+        if (type_tag && type_tag < file_end && strncmp(type_tag, "<type>file</type>", 17) != 0) {
+            scan = next;
+            continue;
         }
-        scan = file_end + 7;
+        const char *data_tag = strstr(name_end, "<data>");
+        uint64_t off = 0, len = 0;
+        if (!data_tag || data_tag >= file_end ||
+            !pkg_xml_extract_u64(data_tag, file_end, "<offset>", &off) ||
+            !pkg_xml_extract_u64(data_tag, file_end, "<length>", &len) || len == 0) {
+            scan = next;
+            continue;
+        }
+        if (is_payload) {
+            payloads++;
+            char payload_fail[256] = "";
+            char tmp_path[PATH_MAX];
+            snprintf(tmp_path, sizeof tmp_path, "%s/.macrunner_pkg_%d_%d.cpio", dest_dir, (int)getpid(), payloads);
+            FILE *cpio_tmp = fopen(tmp_path, "w+b");
+            if (cpio_tmp) {
+                if (pkg_decode_payload_to_cpio(fp, heap_start + off, len, cpio_tmp, payload_fail, sizeof payload_fail) == 0) {
+                    fflush(cpio_tmp);
+                    rewind(cpio_tmp);
+                    if (pkg_extract_cpio_file(cpio_tmp, dest_dir, &entries, payload_fail, sizeof payload_fail) != 0)
+                        failures++;
+                } else {
+                    failures++;
+                }
+                fclose(cpio_tmp);
+                unlink(tmp_path);
+                if (payload_fail[0]) snprintf(last_fail, sizeof last_fail, "%s", payload_fail);
+                __atomic_store_n(&g_tl_tar_done, (unsigned long long)(heap_start + off + len), __ATOMIC_RELAXED);
+            } else {
+                failures++;
+                snprintf(last_fail, sizeof last_fail, "cannot create temporary pkg payload file");
+            }
+        } else if (is_pkg) {
+            nested_seq++;
+            char raw_path[PATH_MAX], xar_path[PATH_MAX];
+            snprintf(raw_path, sizeof raw_path, "%s/.macrunner_nested_%d_%d_%d.raw", dest_dir, (int)getpid(), depth,
+                     nested_seq);
+            snprintf(xar_path, sizeof xar_path, "%s/.macrunner_nested_%d_%d_%d.pkg", dest_dir, (int)getpid(), depth,
+                     nested_seq);
+            FILE *raw = fopen(raw_path, "w+b");
+            int have = 0;
+            if (raw) {
+                if (pkg_copy_range(fp, heap_start + off, len, raw) == 0) {
+                    fflush(raw);
+                    fseeko(raw, 0, SEEK_SET);
+                    unsigned char m[2] = {0};
+                    have = fread(m, 1, 2, raw) == 2;
+                    fclose(raw);
+                    raw = NULL;
+                    const char *use_path = raw_path;
+                    if (have && m[0] == 0x1f && m[1] == 0x8b) {
+                        FILE *gf = fopen(raw_path, "rb");
+                        FILE *xf = fopen(xar_path, "wb");
+                        if (gf && xf && pkg_decompress_stream(gf, 0, len, 16 + MAX_WBITS, xf, last_fail,
+                                                              sizeof last_fail) == 0) {
+                            use_path = xar_path;
+                        } else {
+                            have = 0;
+                            failures++;
+                            if (!last_fail[0])
+                                snprintf(last_fail, sizeof last_fail, "cannot decompress nested pkg component");
+                        }
+                        if (gf) fclose(gf);
+                        if (xf) fclose(xf);
+                    }
+                    if (have) {
+                        int sub_payloads = 0, sub_entries = 0;
+                        char sub_err[256] = "";
+                        if (pkg_import_file(use_path, dest_dir, depth + 1, &sub_payloads, &sub_entries, sub_err,
+                                            sizeof sub_err) == 0 && sub_payloads > 0) {
+                            payloads += sub_payloads;
+                            entries += sub_entries;
+                        } else {
+                            failures++;
+                            if (sub_err[0]) snprintf(last_fail, sizeof last_fail, "%s", sub_err);
+                        }
+                    }
+                } else {
+                    failures++;
+                    if (raw) fclose(raw);
+                    snprintf(last_fail, sizeof last_fail, "cannot extract nested pkg component");
+                }
+            } else {
+                failures++;
+                snprintf(last_fail, sizeof last_fail, "cannot create temporary nested pkg file");
+            }
+            unlink(raw_path);
+            unlink(xar_path);
+        }
+        scan = next;
     }
 
     free(toc);
     fclose(fp);
-    if (payloads_found == 0) {
-        tl_tar_set_err(err, errlen, "no Payload found inside .pkg installer");
+    if (out_payloads) *out_payloads += payloads;
+    if (out_entries) *out_entries += entries;
+    if (payloads == 0) {
+        tl_tar_set_err(err, errlen, "%s", last_fail[0] ? last_fail : "no Payload found inside .pkg installer");
+        return -1;
+    }
+    if (entries == 0 && failures > 0) {
+        tl_tar_set_err(err, errlen, "%s", last_fail[0] ? last_fail : "failed to extract pkg payload");
+        return -1;
+    }
+    return 0;
+}
+
+int henge_tl_import_pkg(const char *pkg_path, const char *dest_dir, char *err, size_t errlen) {
+    if (!pkg_path || !dest_dir) {
+        tl_tar_set_err(err, errlen, "invalid pkg arguments");
+        return -1;
+    }
+    struct stat st;
+    if (stat(pkg_path, &st) != 0) {
+        tl_tar_set_err(err, errlen, "cannot stat %s: %s", pkg_path, strerror(errno));
+        return -1;
+    }
+    __atomic_store_n(&g_tl_tar_total, (unsigned long long)st.st_size, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tl_tar_done, 0, __ATOMIC_RELAXED);
+    int payloads = 0, entries = 0;
+    char local_err[256] = "";
+    if (pkg_import_file(pkg_path, dest_dir, 0, &payloads, &entries, local_err, sizeof local_err) != 0) {
+        tl_tar_set_err(err, errlen, "%s", local_err[0] ? local_err : "cannot extract .pkg installer");
         return -1;
     }
     __atomic_store_n(&g_tl_tar_done, (unsigned long long)st.st_size, __ATOMIC_RELAXED);
-    return total_entries > 0 ? total_entries : 1;
+    return entries > 0 ? entries : 1;
 }
 
 /* ---- On-device Mach-O compatibility inspector ---- */

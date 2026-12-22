@@ -839,6 +839,7 @@ static HKGLContext *ctx_of(NSOpenGLContext *ctx) { return ctx ? ctx->_c : NULL; 
         with_context(c, ^{ img = fbo_frame(c); });
     }
     if (!img) return;
+    henge_tl_frame_tick();
     if (g_log) {
         double now = CACurrentMediaTime();
         if (!c->frames_since) c->frames_since = now;

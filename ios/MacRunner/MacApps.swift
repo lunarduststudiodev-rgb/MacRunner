@@ -223,7 +223,7 @@ final class MacAppsStore: ObservableObject {
                         continue
                     }
                     candidates.append(item)
-                    if dir == shared && item.pathExtension.lowercased() != "app" && item.lastPathComponent != "MacHome" {
+                    if item.pathExtension.lowercased() != "app" && item.lastPathComponent != "MacHome" {
                         let sub = (try? fm.contentsOfDirectory(at: item, includingPropertiesForKeys: [.fileSizeKey])) ?? []
                         for s in sub where !s.lastPathComponent.hasPrefix(".") {
                             let ext = s.pathExtension.lowercased()
@@ -302,7 +302,7 @@ final class MacAppsStore: ObservableObject {
         }
     }
 
-    /// A .dmg (its apps and programs are copied out), a .tar/.tar.gz/.tar.bz2 (unpacked preserving symlinks & +x), an .app, or a lone program.
+    /// A .dmg (its apps and programs are copied out), a .pkg (its Payload extracted), a .tar/.tar.gz/.tar.bz2 (unpacked preserving symlinks & +x), an .app, or a lone program.
     func bring(in url: URL) {
         if Self.isTarArchive(url) {
             extractTar(url, deleteAfter: false)
@@ -491,7 +491,7 @@ struct MacAppsView: View {
                         VStack(spacing: 12) {
                             Image(systemName: "macwindow.badge.plus").font(.system(size: 36)).foregroundStyle(Desk.accent)
                             Text(L10n.text("No Imported Mac Apps")).font(.system(size: 17, weight: .semibold))
-                            Text(L10n.text("Import a .dmg, .app, .tar.gz, .tar.bz2, or ARM64 binary from the Files app to get started."))
+                            Text(L10n.text("Import a .dmg, .pkg, .app, .tar.gz, .tar.bz2, or ARM64 binary from the Files app to get started."))
                                 .font(.system(size: 14)).foregroundStyle(Desk.dim).multilineTextAlignment(.center)
                             Button(L10n.text("Import Mac App")) { picking = true }
                                 .buttonStyle(DeskButtonStyle())
@@ -512,7 +512,7 @@ struct MacAppsView: View {
             .background(Desk.page)
             .navigationTitle("MacRunner")
             .navigationDestination(for: MacApp.self) { MacAppRunView(app: $0) }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .gzip, .bz2, .data] + ["tar", "tgz", "tbz2"].compactMap { UTType(filenameExtension: $0) }) { result in
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .gzip, .bz2, .data] + ["tar", "tgz", "tbz2", "pkg"].compactMap { UTType(filenameExtension: $0) }) { result in
                 if case let .success(url) = result { store.bring(in: url) }
             }
             .confirmationDialog(
