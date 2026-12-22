@@ -35,6 +35,10 @@ static CGImageRef image_of_surface(IOSurfaceRef s) {
 }
 
 static void set_contents(CALayer *self, SEL _cmd, id contents) {
+    if ([self isKindOfClass:[CAMetalLayer class]]) {
+        ((void (*)(id, SEL, id))g_set_contents)(self, _cmd, contents);
+        return;
+    }
     if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == IOSurfaceGetTypeID()) {
         IOSurfaceRef s = (__bridge IOSurfaceRef)contents;
         if (g_said++ < 3)
