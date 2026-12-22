@@ -1164,6 +1164,12 @@ static BOOL is_mouse(NSEventType t) {
         break;
     case NSEventTypeKeyUp: [r keyUp:event]; break;
     case NSEventTypeFlagsChanged: [r flagsChanged:event]; break;
+    case NSEventTypeTabletProximity:
+        if ([r respondsToSelector:@selector(tabletProximity:)]) [r tabletProximity:event];
+        break;
+    case NSEventTypeTabletPoint:
+        if ([r respondsToSelector:@selector(tabletPoint:)]) [r tabletPoint:event];
+        break;
     default: break;
     }
 }
@@ -1275,6 +1281,10 @@ NSArray<NSWindow *> *hk_visible_windows(void) {
     BOOL _repeat;
     short _subtype;
     NSInteger _data1, _data2;
+    NSPoint _tilt;
+    float _rotation, _tangentialPressure;
+    BOOL _enteringProximity, _isTablet;
+    NSUInteger _pointingDeviceType, _deviceID;
 }
 @end
 
@@ -1316,8 +1326,23 @@ static NSInteger g_event_number;
 - (void *)CGEvent { return (__bridge void *)self; } /* the CGEvent functions read their fields from the NSEvent (HKMacC.m) */
 - (NSUInteger)associatedEventsMask { return 0; }
 - (NSInteger)stage { return 0; }
-- (NSUInteger)deviceID { return 0; }
-- (NSPoint)tilt { return NSZeroPoint; }
+- (NSUInteger)deviceID { return _deviceID; }
+- (NSUInteger)pointingDeviceID { return _deviceID; }
+- (NSUInteger)systemTabletID { return _isTablet ? 1 : 0; }
+- (NSUInteger)tabletID { return _isTablet ? 1 : 0; }
+- (NSUInteger)vendorID { return _isTablet ? 0x05AC : 0; } /* Apple */
+- (NSUInteger)vendorPointingDeviceType { return _pointingDeviceType; }
+- (unsigned long long)uniqueID { return _isTablet ? 0x4150504C4550454EULL : 0; }
+- (NSUInteger)capabilityMask { return _isTablet ? 0xFF : 0; }
+- (NSUInteger)buttonMask { return (NSUInteger)g_buttons; }
+- (NSInteger)absoluteX { return (NSInteger)(_location.x * 100.0); }
+- (NSInteger)absoluteY { return (NSInteger)(_location.y * 100.0); }
+- (NSInteger)absoluteZ { return 0; }
+- (NSPoint)tilt { return _tilt; }
+- (float)rotation { return _rotation; }
+- (float)tangentialPressure { return _tangentialPressure; }
+- (BOOL)isEnteringProximity { return _enteringProximity; }
+- (NSUInteger)pointingDeviceType { return _pointingDeviceType; }
 - (BOOL)isSwipeTrackingFromScrollEventsEnabled { return NO; }
 - (id)copyWithZone:(NSZone *)zone {
     NSEvent *e = [NSEvent new];
@@ -1326,6 +1351,9 @@ static NSInteger g_event_number;
     e->_dx = _dx, e->_dy = _dy, e->_precise = _precise, e->_phase = _phase, e->_momentum = _momentum;
     e->_keyCode = _keyCode, e->_chars = _chars, e->_unmod = _unmod, e->_repeat = _repeat, e->_subtype = _subtype;
     e->_data1 = _data1, e->_data2 = _data2;
+    e->_tilt = _tilt, e->_rotation = _rotation, e->_tangentialPressure = _tangentialPressure;
+    e->_enteringProximity = _enteringProximity, e->_isTablet = _isTablet;
+    e->_pointingDeviceType = _pointingDeviceType, e->_deviceID = _deviceID;
     return e;
 }
 
@@ -1357,6 +1385,18 @@ static NSInteger g_event_number;
 }
 - (NSEvent *)hk_withKeyCode:(unsigned short)code characters:(NSString *)chars unmodified:(NSString *)unmod repeat:(BOOL)repeat {
     _keyCode = code, _chars = [chars copy], _unmod = [unmod copy], _repeat = repeat;
+    return self;
+}
+- (NSEvent *)hk_withTabletPressure:(float)pressure tilt:(NSPoint)tilt rotation:(float)rotation
+                        deviceType:(NSUInteger)deviceType enteringProximity:(BOOL)entering isTablet:(BOOL)isTablet {
+    _pressure = pressure;
+    _tilt = tilt;
+    _rotation = rotation;
+    _pointingDeviceType = deviceType;
+    _enteringProximity = entering;
+    _isTablet = isTablet;
+    _deviceID = isTablet ? 1 : 0;
+    if (isTablet && _type != NSEventTypeTabletProximity) _subtype = 1; /* NSEventSubtypeTabletPoint */
     return self;
 }
 
@@ -1869,6 +1909,41 @@ void hk_post_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEvent
         if (type == NSEventTypeLeftMouseUp) g_buttons &= ~1UL;
         if (type == NSEventTypeRightMouseDown) g_buttons |= 2;
         if (type == NSEventTypeRightMouseUp) g_buttons &= ~2UL;
+        post_on_queue(e);
+    }
+}
+
+void hk_post_tablet_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks,
+                          float pressure, NSPoint tilt, float rotation, NSUInteger deviceType) {
+    @autoreleasepool {
+        NSInteger button = (type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp || type == NSEventTypeRightMouseDragged) ? 1 : 0;
+        BOOL isMove = (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
+                       type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged);
+        CGPoint screenPt = [window convertPointToScreen:location];
+        CGFloat dx = 0, dy = 0;
+        if (!hk_mouse_disassociated || isMove) {
+            dx = g_mouse_have_prev ? screenPt.x - g_mouse.x : 0;
+            dy = g_mouse_have_prev ? g_mouse.y - screenPt.y : 0;
+            g_mouse_have_prev = YES;
+            g_mouse = screenPt;
+        }
+        hk_mouse_dx_acc += dx;
+        hk_mouse_dy_acc += dy;
+        NSEvent *e = [NSEvent hk_eventWithType:type window:window location:location modifiers:flags clickCount:clicks button:button];
+        if (isMove) [e hk_withDeltaX:dx deltaY:dy precise:YES phase:0];
+        [e hk_withTabletPressure:pressure tilt:tilt rotation:rotation deviceType:deviceType enteringProximity:NO isTablet:YES];
+        if (type == NSEventTypeLeftMouseDown) g_buttons |= 1;
+        if (type == NSEventTypeLeftMouseUp) g_buttons &= ~1UL;
+        if (type == NSEventTypeRightMouseDown) g_buttons |= 2;
+        if (type == NSEventTypeRightMouseUp) g_buttons &= ~2UL;
+        post_on_queue(e);
+    }
+}
+
+void hk_post_tablet_proximity(NSWindow *window, CGPoint location, BOOL entering, NSUInteger deviceType) {
+    @autoreleasepool {
+        NSEvent *e = [NSEvent hk_eventWithType:NSEventTypeTabletProximity window:window location:location modifiers:g_modifiers clickCount:0 button:0];
+        [e hk_withTabletPressure:0 tilt:NSZeroPoint rotation:0 deviceType:deviceType enteringProximity:entering isTablet:YES];
         post_on_queue(e);
     }
 }

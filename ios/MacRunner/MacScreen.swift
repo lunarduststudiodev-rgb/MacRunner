@@ -5,7 +5,7 @@ import GameController
 /// A Mac app's screen (Mac apps with windows, experimental): the windows Henge's AppKit hands over, scaled to fit,
 /// with the Mac's pointer drawn over them, fingers as a trackpad (or, in touch mode, as a mouse where they land), and
 /// the iOS keyboard as a Mac keyboard.
-final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPointerInteractionDelegate {
+final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, UIPencilInteractionDelegate {
     private var pointerInteractionRef: UIPointerInteraction?
     private var observers: [NSObjectProtocol] = []
     private var attachedMice: [GCMouse] = []
@@ -16,6 +16,12 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     private var lastGcClickCount: Int32 = 1
     private var sawAppLock = false
     private var hasHostedUIViews = false
+    private var pencilDeviceType: Int32 = 1 // 1 = NSPointingDeviceTypePen, 3 = NSPointingDeviceTypeEraser
+    private var pencilInProximity = false
+    private var pencilActive = false
+    private var lastPencilTapTime = Date.distantPast
+    private var lastPencilTapAt = CGPoint.zero
+    private var pencilClickCount: Int32 = 1
     var onCursorStateChange: (() -> Void)?
     private let stage = CALayer()
     private var holders: [CALayer] = []
@@ -84,6 +90,9 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         wheel.allowedScrollTypesMask = .all
         wheel.allowedTouchTypes = []
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        let pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(pencilHovered(_:)))
+        pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
         drag.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         drag.maximumNumberOfTouches = 1
@@ -92,7 +101,10 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         let rightClick = UITapGestureRecognizer(target: self, action: #selector(rightClicked(_:)))
         rightClick.buttonMaskRequired = .secondary
         rightClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
-        for g in [wheel, hover, drag, click, rightClick] as [UIGestureRecognizer] { addGestureRecognizer(g) }
+        for g in [wheel, hover, pencilHover, drag, click, rightClick] as [UIGestureRecognizer] { addGestureRecognizer(g) }
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = self
+        addInteraction(pencilInteraction)
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
         pinch.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         addGestureRecognizer(pinch)
@@ -623,6 +635,155 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         let p = g.location(in: self)
         mouse(3, p)
         mouse(4, p)
+    }
+
+    // MARK: Apple Pencil (pressure, tilt, azimuth, barrel roll, hover, double-tap, squeeze)
+
+    private func pencilTilt(altitude: CGFloat, azimuth: CGVector) -> (Double, Double) {
+        let mag = cos(altitude) // 0 when upright (pi/2), 1 when flat (0)
+        return (Double(azimuth.dx * mag), Double(-azimuth.dy * mag))
+    }
+
+    private func pencilTouchParams(_ touch: UITouch) -> (pressure: Float, tiltX: Double, tiltY: Double, rotation: Float) {
+        let pressure: Float = touch.maximumPossibleForce > 0
+            ? Float(min(max(touch.force / touch.maximumPossibleForce, 0), 1))
+            : 1.0
+        let (tx, ty) = pencilTilt(altitude: touch.altitudeAngle, azimuth: touch.azimuthUnitVector(in: self))
+        var rotation: Float = 0
+        if #available(iOS 17.5, *) {
+            rotation = Float(touch.rollAngle * 180.0 / .pi)
+        }
+        return (pressure, tx, ty, rotation)
+    }
+
+    private func sendPencilTouch(_ touch: UITouch, type: Int32, clicks: Int32) {
+        let p = touch.preciseLocation(in: self)
+        moveCursor(to: mac(p))
+        let params = pencilTouchParams(touch)
+        henge_tl_app_tablet_mouse(type, cursor.x, cursor.y, clicks, sticky.flags,
+                                  params.pressure, params.tiltX, params.tiltY, params.rotation, pencilDeviceType)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        var handled = false
+        for touch in touches where touch.type == .pencil {
+            handled = true
+            pencilActive = true
+            let p = touch.preciseLocation(in: self)
+            let m = mac(p)
+            if !pencilInProximity {
+                pencilInProximity = true
+                henge_tl_app_tablet_proximity(m.x, m.y, 1, pencilDeviceType)
+            }
+            let now = Date()
+            if now.timeIntervalSince(lastPencilTapTime) <= 0.4 &&
+                hypot(p.x - lastPencilTapAt.x, p.y - lastPencilTapAt.y) <= 18 {
+                pencilClickCount += 1
+            } else {
+                pencilClickCount = 1
+            }
+            lastPencilTapTime = now
+            lastPencilTapAt = p
+            sendPencilTouch(touch, type: 1 /* LeftMouseDown */, clicks: pencilClickCount)
+        }
+        if !handled { super.touchesBegan(touches, with: event) }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        var handled = false
+        for touch in touches where touch.type == .pencil {
+            handled = true
+            let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
+            for sample in coalesced {
+                sendPencilTouch(sample, type: 6 /* LeftMouseDragged */, clicks: pencilClickCount)
+            }
+        }
+        if !handled { super.touchesMoved(touches, with: event) }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        var handled = false
+        for touch in touches where touch.type == .pencil {
+            handled = true
+            sendPencilTouch(touch, type: 2 /* LeftMouseUp */, clicks: pencilClickCount)
+            pencilActive = false
+        }
+        if !handled { super.touchesEnded(touches, with: event) }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        var handled = false
+        for touch in touches where touch.type == .pencil {
+            handled = true
+            sendPencilTouch(touch, type: 2 /* LeftMouseUp */, clicks: pencilClickCount)
+            pencilActive = false
+        }
+        if !handled { super.touchesCancelled(touches, with: event) }
+    }
+
+    @objc private func pencilHovered(_ g: UIHoverGestureRecognizer) {
+        let p = g.location(in: self)
+        moveCursor(to: mac(p))
+        let (tx, ty) = pencilTilt(altitude: g.altitudeAngle, azimuth: g.azimuthUnitVector(in: self))
+        var rotation: Float = 0
+        if #available(iOS 17.5, *) {
+            rotation = Float(g.rollAngle * 180.0 / .pi)
+        }
+        switch g.state {
+        case .began:
+            if !pencilInProximity {
+                pencilInProximity = true
+                henge_tl_app_tablet_proximity(cursor.x, cursor.y, 1, pencilDeviceType)
+            }
+            henge_tl_app_tablet_mouse(5 /* MouseMoved */, cursor.x, cursor.y, 0, sticky.flags,
+                                      0, tx, ty, rotation, pencilDeviceType)
+        case .changed:
+            if !pencilActive {
+                henge_tl_app_tablet_mouse(5 /* MouseMoved */, cursor.x, cursor.y, 0, sticky.flags,
+                                          0, tx, ty, rotation, pencilDeviceType)
+            }
+        case .ended, .cancelled:
+            if pencilInProximity {
+                pencilInProximity = false
+                henge_tl_app_tablet_proximity(cursor.x, cursor.y, 0, pencilDeviceType)
+            }
+        default:
+            break
+        }
+    }
+
+    private func togglePencilEraser() {
+        pencilDeviceType = (pencilDeviceType == 1) ? 3 : 1
+        henge_tl_app_tablet_proximity(cursor.x, cursor.y, 1, pencilDeviceType)
+    }
+
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        switch UIPencilInteraction.preferredTapAction {
+        case .switchEraser, .switchPrevious:
+            togglePencilEraser()
+        case .ignore:
+            break
+        default:
+            pointerEvent(3)
+            pointerEvent(4)
+        }
+    }
+
+    @available(iOS 17.5, *)
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        guard squeeze.phase == .ended else { return }
+        if let pose = squeeze.hoverPose {
+            moveCursor(to: mac(pose.location))
+        }
+        switch UIPencilInteraction.preferredSqueezeAction {
+        case .switchEraser, .switchPrevious:
+            togglePencilEraser()
+        case .ignore:
+            break
+        default:
+            pointerEvent(3)
+            pointerEvent(4)
+        }
     }
 
     // MARK: the keyboard

@@ -583,6 +583,29 @@ void henge_tl_app_mouse(int type, double sx, double sy, int clicks, unsigned lon
     hk_post_mouse(w, (NSEventType)type, local, flags, clicks);
 }
 
+void henge_tl_app_tablet_mouse(int type, double sx, double sy, int clicks, unsigned long flags,
+                               float pressure, double tilt_x, double tilt_y, float rotation, int device_type) {
+    CGPoint local = CGPointZero;
+    NSWindow *w = nil;
+    if (g_grab && (type == NSEventTypeLeftMouseDragged || type == NSEventTypeLeftMouseUp)) {
+        w = g_grab;
+        local = CGPointMake(sx - w.frame.origin.x, sy - w.frame.origin.y);
+    } else {
+        w = window_at(sx, sy, &local);
+    }
+    if (!w) return;
+    if (type == NSEventTypeLeftMouseDown) g_grab = w;
+    if (type == NSEventTypeLeftMouseUp) g_grab = nil;
+    hk_post_tablet_mouse(w, (NSEventType)type, local, flags, clicks, pressure, NSMakePoint(tilt_x, tilt_y), rotation, (NSUInteger)device_type);
+}
+
+void henge_tl_app_tablet_proximity(double sx, double sy, int entering, int device_type) {
+    CGPoint local = CGPointZero;
+    NSWindow *w = window_at(sx, sy, &local) ?: NSApp.keyWindow ?: shown().lastObject;
+    if (!w) return;
+    hk_post_tablet_proximity(w, local, entering != 0, (NSUInteger)device_type);
+}
+
 void henge_tl_app_scroll(double sx, double sy, double dx, double dy, int phase) {
     CGPoint local;
     NSWindow *w = window_at(sx, sy, &local);

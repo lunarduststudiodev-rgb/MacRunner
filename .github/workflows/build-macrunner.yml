@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-15
     steps:
       - name: Checkout MacRunner
         uses: actions/checkout@v4

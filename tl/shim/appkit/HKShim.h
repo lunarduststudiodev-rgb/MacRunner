@@ -350,6 +350,21 @@ void hk_add_fallback(Class cls);
 @property(readonly) NSInteger data1, data2;
 @property(readonly) CGFloat magnification;
 @property(readonly) NSTrackingArea *trackingArea;
+@property(readonly) NSPoint tilt;
+@property(readonly) float rotation;
+@property(readonly) float tangentialPressure;
+@property(readonly, getter=isEnteringProximity) BOOL enteringProximity;
+@property(readonly) NSUInteger pointingDeviceType;
+@property(readonly) NSUInteger deviceID;
+@property(readonly) NSUInteger pointingDeviceID;
+@property(readonly) NSUInteger systemTabletID;
+@property(readonly) NSUInteger tabletID;
+@property(readonly) NSUInteger vendorID;
+@property(readonly) NSUInteger vendorPointingDeviceType;
+@property(readonly) unsigned long long uniqueID;
+@property(readonly) NSUInteger capabilityMask;
+@property(readonly) NSUInteger buttonMask;
+@property(readonly) NSInteger absoluteX, absoluteY, absoluteZ;
 + (NSEvent *)otherEventWithType:(NSEventType)type location:(NSPoint)location modifierFlags:(NSEventModifierFlags)flags
                       timestamp:(NSTimeInterval)time windowNumber:(NSInteger)wn context:(id)context subtype:(short)subtype
                           data1:(NSInteger)d1 data2:(NSInteger)d2;
@@ -373,6 +388,8 @@ void hk_add_fallback(Class cls);
                     modifiers:(NSEventModifierFlags)flags clickCount:(NSInteger)clicks button:(NSInteger)button;
 - (NSEvent *)hk_withDeltaX:(CGFloat)dx deltaY:(CGFloat)dy precise:(BOOL)precise phase:(NSEventPhase)phase;
 - (NSEvent *)hk_withKeyCode:(unsigned short)code characters:(NSString *)chars unmodified:(NSString *)unmod repeat:(BOOL)repeat;
+- (NSEvent *)hk_withTabletPressure:(float)pressure tilt:(NSPoint)tilt rotation:(float)rotation
+                        deviceType:(NSUInteger)deviceType enteringProximity:(BOOL)entering isTablet:(BOOL)isTablet;
 /* NSApplication's local monitors run over an event first; NO means one of them swallowed it. */
 + (NSEvent *)hk_runLocalMonitors:(NSEvent *)event;
 @end
@@ -471,6 +488,9 @@ void hk_menu_cell_click(id cell, NSRect frame, NSView *view);
 void hk_menu_cancel(NSMenu *menu);
 NSMenuItem *hk_menu_highlighted(NSMenu *menu);
 void hk_post_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks);
+void hk_post_tablet_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks,
+                          float pressure, NSPoint tilt, float rotation, NSUInteger deviceType);
+void hk_post_tablet_proximity(NSWindow *window, CGPoint location, BOOL entering, NSUInteger deviceType);
 void hk_post_scroll(NSWindow *window, CGPoint location, CGFloat dx, CGFloat dy, NSEventPhase phase);
 void hk_post_key(NSWindow *window, NSEventType type, unsigned short keycode, NSString *chars, NSString *unmod, NSEventModifierFlags flags);
 
