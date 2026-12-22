@@ -229,7 +229,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     }
 
     private func gcMouseButton(_ btn: Int, _ pressed: Bool) {
-        guard PointerLock.isLocked || henge_tl_app_mouse_locked() != 0 else { return }
+        /* GCMouse reports every hardware mouse/trackpad button, locked or not. The UIKit indirect-pointer tap
+           gestures below are suppressed while a GCMouse is attached so clicks are not delivered twice. */
         let bit = 1 << btn
         if pressed {
             guard (gcButtons & bit) == 0 else { return }
@@ -247,7 +248,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         var clicks: Int32 = 1
         if pressed {
             let now = Date()
-            if btn == lastGcClickButton && now.timeIntervalSince(lastGcClick) < 0.4 && hypot(cursor.x - lastGcClickAt.x, cursor.y - lastGcClickAt.y) < 6 {
+            let relative = PointerLock.isLocked || henge_tl_app_mouse_locked() != 0
+            if !relative && btn == lastGcClickButton && now.timeIntervalSince(lastGcClick) < 0.4 && hypot(cursor.x - lastGcClickAt.x, cursor.y - lastGcClickAt.y) < 6 {
                 clicks = 2
             }
             lastGcClick = now
@@ -261,7 +263,6 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     }
 
     private func gcMouseScrolled(_ x: Float, _ y: Float) {
-        guard PointerLock.isLocked || henge_tl_app_mouse_locked() != 0 else { return }
         guard x.isFinite, y.isFinite, (x != 0 || y != 0) else { return }
         henge_tl_app_scroll(cursor.x, cursor.y, CGFloat(x) * 6.0, CGFloat(y) * 6.0, 0)
     }
@@ -507,7 +508,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     }
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
-        if g.allowedTouchTypes.contains(NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)) && PointerLock.isLocked { return }
+        if g.allowedTouchTypes.contains(NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)) &&
+            (PointerLock.isLocked || !attachedMice.isEmpty) { return }
         let p = g.location(in: self)
         mouse(5, p, clicks: 0)
         mouse(1, p)
@@ -565,7 +567,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
 
     private var lastScroll = CGPoint.zero
     @objc private func scrolled(_ g: UIPanGestureRecognizer) {
-        if g.allowedTouchTypes.isEmpty && PointerLock.isLocked { return }
+        if g.allowedTouchTypes.isEmpty && (PointerLock.isLocked || !attachedMice.isEmpty) { return }
         let t = g.translation(in: self), p = mac(g.location(in: self))
         let phase: Int32 = g.state == .began ? 1 : (g.state == .ended || g.state == .cancelled) ? 8 : 4
         if g.state == .began { lastScroll = .zero }
@@ -584,13 +586,16 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     @objc private func hovered(_ g: UIHoverGestureRecognizer) {
         if PointerLock.isLocked || (henge_tl_app_mouse_locked() != 0 && !attachedMice.isEmpty) { return }
         if g.state == .began || g.state == .changed {
-            mouse(5, g.location(in: self), clicks: 0)
+            let p = g.location(in: self)
+            moveCursor(to: mac(p))
+            let type: Int32 = (gcButtons & 1) != 0 ? 6 : (gcButtons & 2) != 0 ? 7 : (gcButtons & 4) != 0 ? 27 : 5
+            henge_tl_app_mouse(type, cursor.x, cursor.y, 0, 0)
             arrow.isHidden = true // a mouse or trackpad shows its own pointer
         }
     }
 
     @objc private func dragged(_ g: UIPanGestureRecognizer) {
-        if PointerLock.isLocked { return }
+        if PointerLock.isLocked || !attachedMice.isEmpty { return }
         let p = g.location(in: self)
         switch g.state {
         case .began: mouse(1, p)
@@ -601,7 +606,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     }
 
     @objc private func rightClicked(_ g: UITapGestureRecognizer) {
-        if PointerLock.isLocked { return }
+        if PointerLock.isLocked || !attachedMice.isEmpty { return }
         let p = g.location(in: self)
         mouse(3, p)
         mouse(4, p)

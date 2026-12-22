@@ -1129,6 +1129,34 @@ static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUI
     return g_hk_oPipeRefl ? g_hk_oPipeRefl(self, c, d, o, refl, err) : nil;
 }
 
+typedef BOOL (*HKSupportsFamilyFn)(id, SEL, NSInteger);
+static HKSupportsFamilyFn g_hk_oSupportsFamily;
+
+/* Blender requires MTLGPUFamilyMac2 in metal_is_supported() and capabilities_init(); an iPad's Apple GPU reports
+   Apple families only, so the guest sees NO and Blender falls back to the Dummy backend (no storage buffers,
+   crash in DebugDraw). Answer Mac/MacCatalyst families YES for guest callers; the hardware is the same M1 GPU. */
+static BOOL hk_ms_supportsFamily(id self, SEL c, NSInteger family) {
+    BOOL real = g_hk_oSupportsFamily ? g_hk_oSupportsFamily(self, c, family) : NO;
+    if (real) return YES;
+    if (tl_image_containing(__builtin_return_address(0)) == NULL) return NO;
+    if (family == 2001 || family == 2002 || family == 4001 || family == 4002) {
+        static int said;
+        if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) == 0)
+            fprintf(stderr, "[HKMetal] guest supportsFamily %ld (Mac family) -> YES\n", (long)family);
+        return YES;
+    }
+    return NO;
+}
+
+typedef BOOL (*HKSupportsBaryFn)(id, SEL);
+static HKSupportsBaryFn g_hk_oSupportsBary;
+static BOOL hk_ms_supportsBary(id self, SEL c) {
+    BOOL real = g_hk_oSupportsBary ? g_hk_oSupportsBary(self, c) : NO;
+    if (real) return YES;
+    if (tl_image_containing(__builtin_return_address(0)) != NULL) return YES;
+    return NO;
+}
+
 static void hk_install_mac_metal_compat(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1198,6 +1226,17 @@ static void hk_install_mac_metal_compat(void) {
                     g_hk_oHeapTex = method_setImplementation(m, (IMP)hk_ms_heapTex);
             }
 
+            fprintf(stderr, "[HKMetal] device probe: unified=%d argbuf=%lu bary=%d mac2=%d\n",
+                    (int)dev.hasUnifiedMemory, (unsigned long)dev.argumentBuffersSupport,
+                    (int)[dev supportsShaderBarycentricCoordinates], (int)[dev supportsFamily:(MTLGPUFamily)2002]);
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"supportsFamily:")))) {
+                g_hk_oSupportsFamily = (HKSupportsFamilyFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_supportsFamily);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"supportsShaderBarycentricCoordinates")))) {
+                g_hk_oSupportsBary = (HKSupportsBaryFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_supportsBary);
+            }
             if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newDefaultLibrary")))) {
                 g_hk_oDefaultLib = (HKNewVoidFn)method_getImplementation(m);
                 method_setImplementation(m, (IMP)hk_ms_defaultLib);
