@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
+#include <limits.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
@@ -32,14 +33,150 @@ static int is_macho(uint32_t magic) {
     return magic == MH_MAGIC_64 || magic == FAT_MAGIC || magic == FAT_CIGAM || magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64;
 }
 
+static int dmg_has_suffix(const char *name, const char *suffix) {
+    size_t n = strlen(name), s = strlen(suffix);
+    return n >= s && !strcasecmp(name + n - s, suffix);
+}
+
+static void dmg_join_path(char *out, size_t outlen, const char *dir, const char *name) {
+    if (!dir || !*dir || !strcmp(dir, "/")) snprintf(out, outlen, "/%s", name);
+    else snprintf(out, outlen, "%s/%s", dir, name);
+}
+
+typedef struct {
+    char **items;
+    int count, cap;
+} DmgNames;
+
+static void dmg_names_add(DmgNames *l, const char *s) {
+    if (l->count == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 8;
+        char **more = realloc(l->items, sizeof *more * (size_t)cap);
+        if (!more) return;
+        l->items = more, l->cap = cap;
+    }
+    char *copy = strdup(s);
+    if (copy) l->items[l->count++] = copy;
+}
+
+static void dmg_names_free(DmgNames *l) {
+    for (int i = 0; i < l->count; i++) free(l->items[i]);
+    free(l->items);
+    l->items = NULL, l->count = l->cap = 0;
+}
+
+/* Folds "." and ".." out of a path, keeping it absolute. */
+static int dmg_norm_path(const char *in, char *out, size_t outlen) {
+    char tmp[PATH_MAX];
+    size_t o = 0;
+    if (outlen < 2) return -1;
+    for (const char *p = in; *p;) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != '/') q++;
+        size_t len = (size_t)(q - p);
+        if (len == 1 && p[0] == '.') {
+        } else if (len == 2 && p[0] == '.' && p[1] == '.') {
+            while (o > 0 && tmp[o - 1] != '/') o--;
+            if (o > 0) o--;
+        } else {
+            if (o + 1 + len >= sizeof tmp) return -1;
+            tmp[o++] = '/';
+            memcpy(tmp + o, p, len), o += len;
+        }
+        p = q;
+    }
+    if (!o) tmp[o++] = '/';
+    if (o + 1 > outlen) return -1;
+    memcpy(out, tmp, o), out[o] = 0;
+    return 0;
+}
+
+/* Follows a link (and links on the way) to a path on the volume. 0 and the path in out, or -1. */
+static int dmg_resolve(TlVolume *vol, const char *path, char *out, size_t outlen, int depth) {
+    if (depth > 8) return -1;
+    TlNode n;
+    if (tl_volume_lookup(vol, path, &n) != 0) return -1;
+    if (!S_ISLNK(n.mode)) {
+        if (strlen(path) >= outlen) return -1;
+        strcpy(out, path);
+        return 0;
+    }
+    char target[PATH_MAX];
+    ssize_t len = tl_volume_readlink(vol, &n, target, sizeof target - 1);
+    if (len <= 0) return -1;
+    target[len] = 0;
+    char joined[PATH_MAX * 2], norm[PATH_MAX];
+    if (target[0] == '/') {
+        snprintf(joined, sizeof joined, "%s", target);
+    } else {
+        char parent[PATH_MAX];
+        snprintf(parent, sizeof parent, "%s", path);
+        char *slash = strrchr(parent, '/');
+        if (!slash) snprintf(parent, sizeof parent, "/");
+        else if (slash == parent) parent[1] = 0;
+        else *slash = 0;
+        snprintf(joined, sizeof joined, "%s/%s", parent, target);
+    }
+    if (dmg_norm_path(joined, norm, sizeof norm) != 0) return -1;
+    return dmg_resolve(vol, norm, out, outlen, depth + 1);
+}
+
+/* Looks for .app folders (or links to them) a few folders down, for images that wrap the app in one. */
+static void dmg_scan_apps(TlVolume *vol, const char *dirpath, const TlNode *dir, int depth, DmgNames *apps, int *budget) {
+    if (depth > 4 || *budget <= 0) return;
+    tl_volume_list(vol, dir, ^int(const char *name, const TlNode *node) {
+        if (*budget <= 0) return 1;
+        (*budget)--;
+        if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) return 0;
+        char path[PATH_MAX];
+        if (strlen(dirpath) + strlen(name) + 2 >= sizeof path) return 0;
+        dmg_join_path(path, sizeof path, dirpath, name);
+        TlNode child = *node;
+        if (S_ISLNK(child.mode)) {
+            if (!dmg_has_suffix(name, ".app")) return 0;
+            char resolved[PATH_MAX];
+            if (dmg_resolve(vol, path, resolved, sizeof resolved, 0) == 0) {
+                TlNode real;
+                if (tl_volume_lookup(vol, resolved, &real) == 0 && S_ISDIR(real.mode)) dmg_names_add(apps, resolved);
+            }
+            return 0;
+        }
+        if (!S_ISDIR(child.mode)) return 0;
+        if (dmg_has_suffix(name, ".app")) {
+            dmg_names_add(apps, path);
+            return 0;
+        }
+        if (name[0] == '.') return 0;
+        dmg_scan_apps(vol, path, &child, depth + 1, apps, budget);
+        return 0;
+    });
+}
+
+typedef struct DmgScan {
+    DmgNames from, names, pkgs;
+    char summary[360];
+    size_t slen;
+    int nroot;
+} DmgScan;
+
 int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errlen) {
     TlDisk *disk = tl_disk_open(dmg, err, errlen);
     if (!disk) return -1;
+    int nparts = tl_disk_partition_count(disk);
+    for (int i = 0; i < nparts && i < 16; i++) {
+        const char *pn = tl_disk_partition_name(disk, i);
+        fprintf(stderr, "[macapps] dmg partition %d: %s at %llu + %llu\n", i, pn ? pn : "",
+                (unsigned long long)tl_disk_partition_offset(disk, i), (unsigned long long)tl_disk_partition_size(disk, i));
+    }
     TlVolume *vol = tl_volume_open(disk, err, errlen);
     if (!vol) {
+        fprintf(stderr, "[macapps] dmg open failed: %s\n", err ? err : "");
         tl_disk_close(disk);
         return -1;
     }
+    fprintf(stderr, "[macapps] dmg volume: %s \"%s\"\n", tl_volume_kind(vol), tl_volume_name(vol));
     TlNode root;
     if (tl_volume_lookup(vol, "/", &root) != 0) {
         snprintf(err, errlen, "The disk image's volume has no top folder.");
@@ -47,39 +184,140 @@ int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errl
         return -1;
     }
     /* What to copy: names first, as copying while listing would walk the catalog twice at once. */
-    __block char **names = NULL;
-    __block int count = 0;
+    DmgScan *st = calloc(1, sizeof *st);
+    if (!st) {
+        snprintf(err, errlen, "Out of memory reading the disk image.");
+        tl_volume_close(vol), tl_disk_close(disk);
+        return -1;
+    }
     tl_volume_list(vol, &root, ^int(const char *name, const TlNode *node) {
+        if (!strcmp(name, ".") || !strcmp(name, "..")) return 0;
+        st->nroot++;
+        if (S_ISLNK(node->mode)) {
+            char target[256];
+            ssize_t tl = tl_volume_readlink(vol, node, target, sizeof target - 1);
+            if (tl > 0) {
+                target[tl] = 0;
+                fprintf(stderr, "[macapps] dmg root: %s (link -> %s)\n", name, target);
+            } else {
+                fprintf(stderr, "[macapps] dmg root: %s (link)\n", name);
+            }
+        } else {
+            fprintf(stderr, "[macapps] dmg root: %s (%s, %llu bytes)\n", name,
+                    S_ISDIR(node->mode) ? "dir" : S_ISREG(node->mode) ? "file" : "other",
+                    (unsigned long long)node->size);
+        }
+        if (st->slen + 1 < sizeof st->summary) {
+            int w = snprintf(st->summary + st->slen, sizeof st->summary - st->slen, "%s%s%s", st->slen ? ", " : "",
+                             name, S_ISDIR(node->mode) ? "/" : "");
+            if (w > 0 && st->slen + (size_t)w < sizeof st->summary) st->slen += (size_t)w;
+        }
         if (name[0] == '.') return 0;
-        size_t len = strlen(name);
-        int app = S_ISDIR(node->mode) && len > 4 && !strcasecmp(name + len - 4, ".app");
-        int program = 0;
+        char path[PATH_MAX];
+        if (strlen(name) + 2 >= sizeof path) return 0;
+        dmg_join_path(path, sizeof path, "/", name);
+        if (dmg_has_suffix(name, ".app")) {
+            if (S_ISDIR(node->mode)) {
+                dmg_names_add(&st->from, path);
+                dmg_names_add(&st->names, name);
+            } else if (S_ISLNK(node->mode)) {
+                char resolved[PATH_MAX];
+                TlNode real;
+                if (dmg_resolve(vol, path, resolved, sizeof resolved, 0) == 0 &&
+                    tl_volume_lookup(vol, resolved, &real) == 0 && S_ISDIR(real.mode)) {
+                    dmg_names_add(&st->from, resolved);
+                    dmg_names_add(&st->names, name);
+                }
+            }
+            return 0;
+        }
+        if (dmg_has_suffix(name, ".pkg") && (S_ISREG(node->mode) || S_ISDIR(node->mode))) {
+            dmg_names_add(&st->pkgs, name);
+            return 0;
+        }
         if (S_ISREG(node->mode) && node->size >= 4) {
             uint32_t magic = 0;
-            if (tl_volume_read(vol, node, 0, &magic, 4) == 4) program = is_macho(magic);
+            if (tl_volume_read(vol, node, 0, &magic, 4) == 4 && is_macho(magic)) {
+                dmg_names_add(&st->from, path);
+                dmg_names_add(&st->names, name);
+            }
         }
-        if (!app && !program) return 0;
-        char **more = realloc(names, sizeof *names * (size_t)(count + 1));
-        if (!more) return 1;
-        names = more;
-        names[count++] = strdup(name);
         return 0;
     });
     int copied = 0;
-    for (int i = 0; i < count; i++) {
-        char from[1100], to[2048];
-        snprintf(from, sizeof from, "/%s", names[i]);
-        snprintf(to, sizeof to, "%s/%s", dir, names[i]);
+    for (int i = 0; i < st->from.count && i < st->names.count; i++) {
+        char to[2048];
+        snprintf(to, sizeof to, "%s/%s", dir, st->names.items[i]);
         char why[512] = "";
-        if (tl_volume_extract(vol, from, to, why, sizeof why) == 0) copied++;
-        else snprintf(err, errlen, "Could not copy %s: %s", names[i], why);
-        free(names[i]);
+        if (tl_volume_extract(vol, st->from.items[i], to, why, sizeof why) == 0) copied++;
+        else snprintf(err, errlen, "Could not copy %s: %s", st->names.items[i], why);
     }
-    free(names);
+    if (!copied && st->from.count) {
+        dmg_names_free(&st->from), dmg_names_free(&st->names), dmg_names_free(&st->pkgs);
+        free(st);
+        tl_volume_close(vol);
+        tl_disk_close(disk);
+        return -1;
+    }
+    /* Some images hold a .pkg installer at the top level (a package wrapped in a disk image). */
+    for (int i = 0; !copied && i < st->pkgs.count; i++) {
+        char from[PATH_MAX], tmp[2048], why[512] = "";
+        dmg_join_path(from, sizeof from, "/", st->pkgs.items[i]);
+        snprintf(tmp, sizeof tmp, "%s/.macrunner_dmg_pkg_%d_%d.pkg", dir, (int)getpid(), i);
+        unlink(tmp);
+        fprintf(stderr, "[macapps] dmg: extracting %s to import its package\n", st->pkgs.items[i]);
+        if (tl_volume_extract(vol, from, tmp, why, sizeof why) != 0) {
+            fprintf(stderr, "[macapps] dmg: could not extract %s: %s\n", st->pkgs.items[i], why);
+            snprintf(err, errlen, "Could not copy %s: %s", st->pkgs.items[i], why);
+            unlink(tmp);
+            continue;
+        }
+        char pkg_err[256] = "";
+        int n = henge_tl_import_pkg(tmp, dir, pkg_err, sizeof pkg_err);
+        unlink(tmp);
+        fprintf(stderr, "[macapps] dmg: package %s -> %d (%s)\n", st->pkgs.items[i], n, pkg_err);
+        if (n > 0) copied = n;
+        else snprintf(err, errlen, "%s", pkg_err[0] ? pkg_err : "could not install the package in the disk image");
+    }
+    /* Or the app may sit inside a folder in the image. */
+    DmgNames apps = {0};
+    if (!copied && !st->from.count && !st->pkgs.count) {
+        int budget = 4000;
+        dmg_scan_apps(vol, "/", &root, 0, &apps, &budget);
+        for (int i = 0; i < apps.count; i++) {
+            const char *base = strrchr(apps.items[i], '/');
+            base = base ? base + 1 : apps.items[i];
+            char to[2048], why[512] = "";
+            snprintf(to, sizeof to, "%s/%s", dir, base);
+            fprintf(stderr, "[macapps] dmg: copying %s -> %s\n", apps.items[i], to);
+            if (tl_volume_extract(vol, apps.items[i], to, why, sizeof why) == 0) copied++;
+            else snprintf(err, errlen, "Could not copy %s: %s", apps.items[i], why);
+        }
+    }
+    int had_candidates = st->from.count > 0 || st->pkgs.count > 0;
+    int nroot = st->nroot;
+    char summary[sizeof st->summary];
+    memcpy(summary, st->summary, sizeof summary);
+    dmg_names_free(&st->from), dmg_names_free(&st->names), dmg_names_free(&st->pkgs);
+    dmg_names_free(&apps);
+    if (!copied) {
+        const char *kind = tl_volume_kind(vol);
+        const char *vn = tl_volume_name(vol);
+        if (had_candidates) {
+            /* errors from the copy/package attempts are already in err */
+            if (!err || !*err) snprintf(err, errlen, "The disk image holds no usable app or program.");
+        } else if (nroot) {
+            snprintf(err, errlen, "No app or program at the top level of this %s image (%s): %s", kind ?: "disk",
+                     vn && *vn ? vn : "untitled", summary);
+        } else {
+            snprintf(err, errlen, "The %s volume \"%s\" has no files at its top level.", kind ?: "disk image",
+                     vn && *vn ? vn : "untitled");
+        }
+        fprintf(stderr, "[macapps] dmg: %s\n", err ? err : "no app found");
+    }
+    free(st);
     tl_volume_close(vol);
     tl_disk_close(disk);
-    if (!copied && count) return -1;
-    if (!count) snprintf(err, errlen, "The disk image holds no app or program at its top level.");
     return copied;
 }
 
