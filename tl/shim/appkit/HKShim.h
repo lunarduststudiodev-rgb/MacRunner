@@ -155,6 +155,8 @@ void hk_add_fallback(Class cls);
 - (void)keyDown:(NSEvent *)event;
 - (void)keyUp:(NSEvent *)event;
 - (void)flagsChanged:(NSEvent *)event;
+- (void)tabletProximity:(NSEvent *)event;
+- (void)tabletPoint:(NSEvent *)event;
 - (void)cursorUpdate:(NSEvent *)event;
 - (void)magnifyWithEvent:(NSEvent *)event;
 - (void)noResponderFor:(SEL)selector;
