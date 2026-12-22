@@ -452,6 +452,32 @@ int henge_tl_app_run(void) {
     setenv("HOME", home.UTF8String, 1);
     NSString *tmp = NSTemporaryDirectory();
     if (tmp.length) setenv("TMPDIR", tmp.UTF8String, 1);
+    /* Blender locates its bundled OpenColorIO config through its appdir heuristics; point the documented env
+       overrides at <app>/Contents/Resources/<ver>/datafiles when present so color management always loads. */
+    if (g_app) {
+        NSString *res = [g_app stringByAppendingPathComponent:@"Contents/Resources"];
+        BOOL blender = [g_app.lastPathComponent.lowercaseString containsString:@"blender"];
+        BOOL found = NO;
+        NSArray<NSString *> *vers = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:res error:nil];
+        for (NSString *ver in vers) {
+            NSString *data = [[res stringByAppendingPathComponent:ver] stringByAppendingPathComponent:@"datafiles"];
+            NSString *ocio = [data stringByAppendingPathComponent:@"colormanagement/config.ocio"];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:ocio]) {
+                found = YES;
+                if (!getenv("BLENDER_SYSTEM_DATAFILES")) {
+                    setenv("BLENDER_SYSTEM_DATAFILES", data.fileSystemRepresentation, 1);
+                    fprintf(stderr, "henge: tl: bundled datafiles -> %s\n", data.fileSystemRepresentation);
+                }
+                if (!getenv("OCIO")) {
+                    setenv("OCIO", ocio.fileSystemRepresentation, 1);
+                    fprintf(stderr, "henge: tl: bundled OCIO config -> %s\n", ocio.fileSystemRepresentation);
+                }
+                break;
+            }
+        }
+        if (!found && blender)
+            fprintf(stderr, "henge: tl: no bundled colormanagement config under %s\n", res.fileSystemRepresentation);
+    }
     int argc = (int)g_args.count;
     const char **argv = calloc((size_t)argc + 1, sizeof *argv);
     for (int i = 0; i < argc; i++) argv[i] = strdup(g_args[i].UTF8String);

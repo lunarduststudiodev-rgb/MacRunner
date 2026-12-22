@@ -1489,6 +1489,169 @@ static int pkg_decode_payload_to_cpio(FILE *pkg, uint64_t offset, uint64_t lengt
     return -1;
 }
 
+/* ---- GOG macOS .pkg: the outer XAR's package.pkg/Scripts is a gzip stream of old-ASCII (070707) CPIO whose
+   ./payload/ holds the game's .app. Stream it straight to files: uncompressed it can be 8+ GB. ---- */
+typedef struct {
+    FILE *fp;
+    uint64_t remaining; /* compressed bytes left in this XAR entry */
+    z_stream z;
+    uint8_t in[65536];
+    int ended, error;
+} PkgGzStream;
+
+static int pkg_gz_read(PkgGzStream *g, void *dst, size_t n) {
+    uint8_t *out = dst;
+    size_t got = 0;
+    while (got < n) {
+        if (g->z.avail_in == 0) {
+            if (g->remaining == 0) break;
+            size_t take = g->remaining < sizeof g->in ? (size_t)g->remaining : sizeof g->in;
+            size_t r = fread(g->in, 1, take, g->fp);
+            if (r != take) { g->error = 1; return -1; }
+            g->remaining -= r;
+            pkg_progress_add(r);
+            g->z.next_in = g->in;
+            g->z.avail_in = (uInt)r;
+        }
+        g->z.next_out = out + got;
+        g->z.avail_out = (uInt)(n - got);
+        uInt before_out = g->z.avail_out, before_in = g->z.avail_in;
+        int rc = inflate(&g->z, Z_NO_FLUSH);
+        got = n - g->z.avail_out;
+        if (rc == Z_STREAM_END) { g->ended = 1; break; }
+        if (rc != Z_OK) { g->error = 1; return -1; }
+        if (g->z.avail_out == before_out && g->z.avail_in == before_in) { g->error = 1; return -1; }
+    }
+    return (int)got;
+}
+
+static int pkg_gz_skip(PkgGzStream *g, uint64_t n) {
+    uint8_t buf[16384];
+    while (n > 0) {
+        size_t take = n > sizeof buf ? sizeof buf : (size_t)n;
+        int r = pkg_gz_read(g, buf, take);
+        if (r != (int)take) return -1;
+        n -= (uint64_t)r;
+    }
+    return 0;
+}
+
+/* Returns the number of payload/ files/dirs extracted (0 when Scripts is not a GOG payload, e.g. an Apple
+   installer Scripts archive), or -1 with err set. *out_entries is not changed on failure before payload entries. */
+static int pkg_extract_gog_scripts(FILE *pkg, uint64_t offset, uint64_t length, const char *dest_dir, int *out_entries,
+                                   char *err, size_t errlen) {
+    if (fseeko(pkg, (off_t)offset, SEEK_SET) != 0) return -1;
+    PkgGzStream g;
+    memset(&g, 0, sizeof g);
+    g.fp = pkg;
+    g.remaining = length;
+    if (inflateInit2(&g.z, 15 + 32) != Z_OK) return -1;
+    uint8_t *copy = malloc(256 * 1024);
+    if (!copy) { inflateEnd(&g.z); return -1; }
+    int rc = 0, entries = 0, saw_gog = 0;
+    for (;;) {
+        uint8_t hdr[76];
+        int got = pkg_gz_read(&g, hdr, 76);
+        if (got == 0) break;
+        if (got != 76) { rc = -1; tl_tar_set_err(err, errlen, "truncated GOG Scripts CPIO"); break; }
+        if (memcmp(hdr, "070707", 6) != 0) {
+            if (entries == 0 && !saw_gog) { rc = 0; break; } /* not GOG's old-ASCII CPIO */
+            rc = -1; tl_tar_set_err(err, errlen, "unsupported CPIO format inside .pkg Scripts"); break;
+        }
+        uint64_t mode = pkg_parse_octal((const char *)hdr + 18, 6);
+        uint64_t namesize = pkg_parse_octal((const char *)hdr + 59, 6);
+        uint64_t filesize = pkg_parse_octal((const char *)hdr + 65, 11);
+        if (namesize == 0 || namesize > 4096 || filesize > (20ull << 30)) {
+            rc = -1; tl_tar_set_err(err, errlen, "invalid GOG CPIO header"); break;
+        }
+        char rawname[4097];
+        if (pkg_gz_read(&g, rawname, (size_t)namesize) != (int)namesize) {
+            rc = -1; tl_tar_set_err(err, errlen, "truncated GOG CPIO name"); break;
+        }
+        rawname[namesize] = '\0';
+        if (rawname[namesize - 1] != '\0') {
+            rc = -1; tl_tar_set_err(err, errlen, "unterminated GOG CPIO name"); break;
+        }
+        if (strcmp(rawname, "TRAILER!!!") == 0) break;
+        char rel[PATH_MAX];
+        const char *use_rel = NULL;
+        if (tl_tar_sanitize_rel(rawname, rel, sizeof rel) && strncmp(rel, "payload/", 8) == 0 && rel[8] != '\0')
+            use_rel = rel + 8;
+        if (!use_rel) {
+            if (pkg_gz_skip(&g, filesize) != 0) {
+                rc = -1; tl_tar_set_err(err, errlen, "truncated GOG CPIO data"); break;
+            }
+            continue;
+        }
+        saw_gog = 1;
+        char full[PATH_MAX];
+        if (snprintf(full, sizeof full, "%s/%s", dest_dir, use_rel) >= (int)sizeof full) {
+            if (pkg_gz_skip(&g, filesize) != 0) {
+                rc = -1; tl_tar_set_err(err, errlen, "truncated GOG CPIO data"); break;
+            }
+            continue;
+        }
+        mode_t ftype = (mode_t)(mode & S_IFMT);
+        if (ftype == S_IFDIR) {
+            tl_tar_mkdirs_under(dest_dir, use_rel, 0755);
+            if (pkg_gz_skip(&g, filesize) != 0) {
+                rc = -1; tl_tar_set_err(err, errlen, "truncated GOG CPIO directory"); break;
+            }
+            entries++;
+            if (out_entries) (*out_entries)++;
+            pkg_progress_entry();
+        } else if (ftype == S_IFLNK && filesize < PATH_MAX) {
+            char target[PATH_MAX];
+            if (pkg_gz_read(&g, target, (size_t)filesize) != (int)filesize) {
+                rc = -1; tl_tar_set_err(err, errlen, "truncated GOG CPIO symlink"); break;
+            }
+            target[filesize] = '\0';
+            char parent[PATH_MAX];
+            tl_tar_parent(use_rel, parent, sizeof parent);
+            if (parent[0]) tl_tar_mkdirs_under(dest_dir, parent, 0755);
+            unlink(full);
+            symlink(target, full);
+            entries++;
+            if (out_entries) (*out_entries)++;
+            pkg_progress_entry();
+        } else if (ftype == S_IFREG) {
+            char parent[PATH_MAX];
+            tl_tar_parent(use_rel, parent, sizeof parent);
+            if (parent[0]) tl_tar_mkdirs_under(dest_dir, parent, 0755);
+            unlink(full);
+            int fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, ((mode_t)mode & 0777) | 0600);
+            if (fd < 0) {
+                if (pkg_gz_skip(&g, filesize) != 0) {
+                    rc = -1; tl_tar_set_err(err, errlen, "truncated GOG CPIO data"); break;
+                }
+                continue;
+            }
+            uint64_t remaining = filesize;
+            while (remaining > 0) {
+                size_t chunk = remaining > 256 * 1024 ? 256 * 1024 : (size_t)remaining;
+                int r = pkg_gz_read(&g, copy, chunk);
+                if (r != (int)chunk) { rc = -1; tl_tar_set_err(err, errlen, "truncated GOG CPIO file"); break; }
+                if (tl_tar_write_all(fd, copy, chunk) != 0) { rc = -1; tl_tar_set_err(err, errlen, "cannot write GOG game file"); break; }
+                remaining -= (uint64_t)chunk;
+            }
+            fchmod(fd, ((mode_t)mode & 0777) | 0600);
+            close(fd);
+            if (rc != 0) break;
+            entries++;
+            if (out_entries) (*out_entries)++;
+            pkg_progress_entry();
+        } else {
+            if (pkg_gz_skip(&g, filesize) != 0) {
+                rc = -1; tl_tar_set_err(err, errlen, "truncated GOG CPIO data"); break;
+            }
+        }
+    }
+    free(copy);
+    inflateEnd(&g.z);
+    if (rc != 0) return -1;
+    return entries;
+}
+
 static int pkg_xml_extract_u64(const char *start, const char *end, const char *open_tag, uint64_t *out) {
     const char *p = strstr(start, open_tag);
     if (!p || p >= end) return 0;
@@ -1586,8 +1749,9 @@ static int pkg_import_file(const char *pkg_path, const char *dest_dir, int depth
         if (!name_start || !name_end) continue;
         size_t nlen = (size_t)(name_end - name_start);
         int is_payload = (nlen == 7 && memcmp(name_start, "Payload", 7) == 0);
+        int is_scripts = (nlen == 7 && memcmp(name_start, "Scripts", 7) == 0);
         int is_pkg = (depth < 4 && nlen > 4 && memcmp(name_start + nlen - 4, ".pkg", 4) == 0);
-        if (!is_payload && !is_pkg) continue;
+        if (!is_payload && !is_scripts && !is_pkg) continue;
         uint64_t off = 0, len = 0;
         if (!pkg_xml_extract_u64(data_tag, data_end, "<offset>", &off) ||
             !pkg_xml_extract_u64(data_tag, data_end, "<length>", &len) || len == 0)
@@ -1616,6 +1780,28 @@ static int pkg_import_file(const char *pkg_path, const char *dest_dir, int depth
             } else {
                 failures++;
                 snprintf(last_fail, sizeof last_fail, "cannot create temporary pkg payload file");
+            }
+        } else if (is_scripts) {
+            /* GOG macOS installer: package.pkg/Scripts is a gzip CPIO with ./payload/<Game>.app; Apple component
+               packages also carry Scripts archives, so only stream ones that are gzip and contain payload/ paths. */
+            unsigned char magic[2] = {0};
+            int compressed = 0;
+            if (fseeko(fp, (off_t)(heap_start + off), SEEK_SET) == 0 && fread(magic, 1, 2, fp) == 2 &&
+                ((magic[0] == 0x1f && magic[1] == 0x8b) ||
+                 (magic[0] == 0x78 && (magic[1] == 0x01 || magic[1] == 0x9c || magic[1] == 0xda))))
+                compressed = 1;
+            if (compressed) {
+                int before = entries;
+                char scripts_err[256] = "";
+                __atomic_store_n(&g_pkg_stage, 2, __ATOMIC_RELAXED);
+                int got_entries = pkg_extract_gog_scripts(fp, heap_start + off, len, dest_dir, &entries, scripts_err,
+                                                           sizeof scripts_err);
+                if (got_entries > 0 && entries > before) {
+                    payloads++;
+                    __atomic_store_n(&g_tl_tar_done, (unsigned long long)(heap_start + off + len), __ATOMIC_RELAXED);
+                } else if (got_entries < 0 && scripts_err[0]) {
+                    snprintf(last_fail, sizeof last_fail, "%s", scripts_err);
+                }
             }
         } else if (is_pkg) {
             nested_seq++;
