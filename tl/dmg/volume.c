@@ -238,7 +238,19 @@ static int extract_file(Extractor *x, const TlNode *node, const char *dest) {
         ssize_t n = tl_volume_read(x->vol, node, off, x->buf, 1 << 20);
         if (n < 0) { close(fd); tl_set_err(x->err, x->errlen, "cannot read %s from the image", dest); return -1; }
         if (n == 0) break;
-        if (write(fd, x->buf, (size_t)n) != n) { close(fd); tl_set_err(x->err, x->errlen, "cannot write %s", dest); return -1; }
+        size_t written = 0;
+        while (written < (size_t)n) {
+            ssize_t w = write(fd, x->buf + written, (size_t)n - written);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                int e = errno;
+                close(fd);
+                unlink(dest);
+                tl_set_err(x->err, x->errlen, "cannot write %s at %llu bytes: %s", dest, (unsigned long long)(off + written), strerror(e));
+                return -1;
+            }
+            written += (size_t)w;
+        }
         off += (uint64_t)n;
     }
     fchmod(fd, node->mode & 07777 & ~(S_ISUID | S_ISGID));

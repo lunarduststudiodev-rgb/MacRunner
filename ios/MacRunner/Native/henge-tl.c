@@ -1869,7 +1869,12 @@ static int pkg_extract_gog_scripts(FILE *pkg, uint64_t offset, uint64_t length, 
                 size_t chunk = remaining > 256 * 1024 ? 256 * 1024 : (size_t)remaining;
                 int r = pkg_gz_read(&g, copy, chunk);
                 if (r != (int)chunk) { rc = -1; tl_tar_set_err(err, errlen, "truncated GOG CPIO file"); break; }
-                if (tl_tar_write_all(fd, copy, chunk) != 0) { rc = -1; tl_tar_set_err(err, errlen, "cannot write GOG game file"); break; }
+                if (tl_tar_write_all(fd, copy, chunk) != 0) {
+                    int e = errno;
+                    rc = -1;
+                    tl_tar_set_err(err, errlen, "cannot write GOG game file %s: %s", use_rel, strerror(e));
+                    break;
+                }
                 remaining -= (uint64_t)chunk;
             }
             fchmod(fd, ((mode_t)mode & 0777) | 0600);

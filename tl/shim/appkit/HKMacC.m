@@ -901,6 +901,8 @@ static id hk_ms_newHeap(id self, SEL c, id d) NS_RETURNS_RETAINED;
 static id hk_ms_heapBuf(id self, SEL c, NSUInteger len, NSUInteger o) NS_RETURNS_RETAINED;
 static id hk_ms_heapTex(id self, SEL c, MTLTextureDescriptor *d) NS_RETURNS_RETAINED;
 
+static void hk_ms_didModifyRange(id self, SEL c, NSRange r) { (void)self; (void)c; (void)r; }
+
 static id hk_ms_bufLen(id self, SEL c, NSUInteger len, NSUInteger o) {
     NSUInteger fixed = hk_ms_fixOpts(o, "buffer");
     id r = ((HKNewBufLenFn)g_hk_oBufLen)(self, c, len, fixed);
@@ -1217,6 +1219,15 @@ static void hk_install_mac_metal_compat(void) {
             hd.storageMode = MTLStorageModePrivate;
             id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
             Class H = h ? object_getClass(h) : Nil;
+
+            id<MTLBuffer> probeBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+            Class B = probeBuf ? object_getClass(probeBuf) : Nil;
+            if (B) {
+                SEL dmrSel = NSSelectorFromString(@"didModifyRange:");
+                Method bm = class_getInstanceMethod(B, dmrSel);
+                if (bm) method_setImplementation(bm, (IMP)hk_ms_didModifyRange);
+                else class_addMethod(B, dmrSel, (IMP)hk_ms_didModifyRange, "v@:{_NSRange=QQ}");
+            }
 
             Class BL = Nil, RE = Nil, SE = Nil;
             id<MTLCommandQueue> q = [dev newCommandQueue];
