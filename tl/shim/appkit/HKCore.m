@@ -1186,12 +1186,16 @@ static BOOL is_mouse(NSEventType t) {
         break;
     case NSEventTypeKeyUp: [r keyUp:event]; break;
     case NSEventTypeFlagsChanged: [r flagsChanged:event]; break;
-    case NSEventTypeTabletProximity:
-        if ([r respondsToSelector:@selector(tabletProximity:)]) [r tabletProximity:event];
+    case NSEventTypeTabletProximity: {
+        NSResponder *target = [self hk_viewAt:event.locationInWindow] ?: _contentView ?: r;
+        if ([target respondsToSelector:@selector(tabletProximity:)]) [target tabletProximity:event];
         break;
-    case NSEventTypeTabletPoint:
-        if ([r respondsToSelector:@selector(tabletPoint:)]) [r tabletPoint:event];
+    }
+    case NSEventTypeTabletPoint: {
+        NSResponder *target = [self hk_viewAt:event.locationInWindow] ?: _contentView ?: r;
+        if ([target respondsToSelector:@selector(tabletPoint:)]) [target tabletPoint:event];
         break;
+    }
     default: break;
     }
 }
@@ -1439,7 +1443,9 @@ static NSInteger g_event_number;
     _enteringProximity = entering;
     _isTablet = isTablet;
     _deviceID = isTablet ? 1 : 0;
-    if (isTablet && _type != NSEventTypeTabletProximity) _subtype = 1; /* NSEventSubtypeTabletPoint */
+    if (isTablet) {
+        _subtype = (_type == NSEventTypeTabletProximity) ? 2 : 1; /* NSEventSubtypeTabletProximity : NSEventSubtypeTabletPoint */
+    }
     return self;
 }
 
@@ -1929,19 +1935,53 @@ static void post_on_queue(NSEvent *e) {
 
 double hk_mouse_dx_acc, hk_mouse_dy_acc;
 static BOOL g_mouse_have_prev;
+static volatile uint64_t g_mouse_warp_seq;
+static BOOL g_tablet_was_active;
+static NSUInteger g_last_tablet_device;
+static BOOL g_tablet_device_dirty;
 
 void hk_mouse_warped(CGPoint appkit_pt) {
     g_mouse = appkit_pt;
     g_mouse_have_prev = NO;
+    g_mouse_warp_seq++;
+}
+
+uint64_t hk_mouse_warp_sync(double *x, double *y) {
+    if (x) *x = g_mouse.x;
+    if (y) *y = g_mouse.y;
+    return g_mouse_warp_seq;
+}
+
+static NSInteger default_button_for_type(NSEventType type) {
+    switch (type) {
+    case NSEventTypeRightMouseDown: case NSEventTypeRightMouseUp: case NSEventTypeRightMouseDragged:
+        return 1;
+    case NSEventTypeOtherMouseDown: case NSEventTypeOtherMouseUp: case NSEventTypeOtherMouseDragged:
+        return 2;
+    default:
+        return 0;
+    }
 }
 
 void hk_post_mouse_delta(NSWindow *window, CGFloat dx, CGFloat dy, NSEventModifierFlags flags) {
     @autoreleasepool {
         hk_mouse_dx_acc += dx;
         hk_mouse_dy_acc += dy;
-        NSEventType type = (g_buttons & 1) ? NSEventTypeLeftMouseDragged :
-                           (g_buttons & 2) ? NSEventTypeRightMouseDragged : NSEventTypeMouseMoved;
-        NSInteger button = (type == NSEventTypeRightMouseDragged) ? 1 : 0;
+        NSEventType type = NSEventTypeMouseMoved;
+        NSInteger button = 0;
+        if (g_buttons & 1UL) {
+            type = NSEventTypeLeftMouseDragged;
+            button = 0;
+        } else if (g_buttons & 2UL) {
+            type = NSEventTypeRightMouseDragged;
+            button = 1;
+        } else if (g_buttons & ~3UL) {
+            type = NSEventTypeOtherMouseDragged;
+            button = 2;
+            for (NSInteger b = 2; b < 32; b++) {
+                if (g_buttons & (1UL << b)) { button = b; break; }
+            }
+        }
         NSPoint loc = [window convertPointFromScreen:g_mouse];
         NSEvent *e = [NSEvent hk_eventWithType:type window:window location:loc modifiers:flags clickCount:0 button:button];
         [e hk_withDeltaX:dx deltaY:dy precise:YES phase:0];
@@ -1950,11 +1990,12 @@ void hk_post_mouse_delta(NSWindow *window, CGFloat dx, CGFloat dy, NSEventModifi
 }
 
 extern volatile int hk_mouse_disassociated;
-void hk_post_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks) {
+void hk_post_mouse_button(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks, NSInteger button) {
     @autoreleasepool {
-        NSInteger button = (type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp || type == NSEventTypeRightMouseDragged) ? 1 : 0;
+        if (button < 0) button = default_button_for_type(type);
         BOOL isMove = (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
                        type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged);
+        BOOL isDown = (type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown);
         CGPoint screenPt = [window convertPointToScreen:location];
         CGFloat dx = 0, dy = 0;
         if (!hk_mouse_disassociated || isMove) {
@@ -1966,22 +2007,35 @@ void hk_post_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEvent
         hk_mouse_dx_acc += dx;
         hk_mouse_dy_acc += dy;
         NSEvent *e = [NSEvent hk_eventWithType:type window:window location:location modifiers:flags clickCount:clicks button:button];
-        if (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
-            type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged) {
+        if (isMove) {
             [e hk_withDeltaX:dx deltaY:dy precise:YES phase:0];
         }
-        if (type == NSEventTypeLeftMouseDown) g_buttons |= 1;
+        /* When switching from Apple Pencil back to a regular mouse, carry a proximity-exit subtype on the first
+           mouse press/drag so apps like Blender clear their active stylus state cleanly. */
+        if (g_tablet_was_active && (isDown || (isMove && type != NSEventTypeMouseMoved))) {
+            g_tablet_was_active = NO;
+            e->_subtype = 2; /* NSEventSubtypeTabletProximity */
+            e->_enteringProximity = NO;
+            e->_isTablet = NO;
+        }
+        if (type == NSEventTypeLeftMouseDown) g_buttons |= 1UL;
         if (type == NSEventTypeLeftMouseUp) g_buttons &= ~1UL;
-        if (type == NSEventTypeRightMouseDown) g_buttons |= 2;
+        if (type == NSEventTypeRightMouseDown) g_buttons |= 2UL;
         if (type == NSEventTypeRightMouseUp) g_buttons &= ~2UL;
+        if (type == NSEventTypeOtherMouseDown && button >= 0 && button < 32) g_buttons |= (1UL << button);
+        if (type == NSEventTypeOtherMouseUp && button >= 0 && button < 32) g_buttons &= ~(1UL << button);
         post_on_queue(e);
     }
+}
+
+void hk_post_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks) {
+    hk_post_mouse_button(window, type, location, flags, clicks, -1);
 }
 
 void hk_post_tablet_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks,
                           float pressure, NSPoint tilt, float rotation, NSUInteger deviceType) {
     @autoreleasepool {
-        NSInteger button = (type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp || type == NSEventTypeRightMouseDragged) ? 1 : 0;
+        NSInteger button = default_button_for_type(type);
         BOOL isMove = (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
                        type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged);
         CGPoint screenPt = [window convertPointToScreen:location];
@@ -1996,17 +2050,29 @@ void hk_post_tablet_mouse(NSWindow *window, NSEventType type, CGPoint location, 
         hk_mouse_dy_acc += dy;
         NSEvent *e = [NSEvent hk_eventWithType:type window:window location:location modifiers:flags clickCount:clicks button:button];
         if (isMove) [e hk_withDeltaX:dx deltaY:dy precise:YES phase:0];
-        [e hk_withTabletPressure:pressure tilt:tilt rotation:rotation deviceType:deviceType enteringProximity:NO isTablet:YES];
-        if (type == NSEventTypeLeftMouseDown) g_buttons |= 1;
+        BOOL switchDevice = (type == NSEventTypeLeftMouseDown && (g_tablet_device_dirty || (g_last_tablet_device != 0 && g_last_tablet_device != deviceType)));
+        [e hk_withTabletPressure:pressure tilt:tilt rotation:rotation deviceType:deviceType enteringProximity:switchDevice isTablet:YES];
+        if (switchDevice) {
+            /* Carry proximity subtype on device-mode transition (e.g. Pen <-> Eraser) so Blender updates GHOST_TabletData::Active. */
+            e->_subtype = 2; /* NSEventSubtypeTabletProximity */
+            g_tablet_device_dirty = NO;
+        }
+        g_tablet_was_active = YES;
+        g_last_tablet_device = deviceType;
+        if (type == NSEventTypeLeftMouseDown) g_buttons |= 1UL;
         if (type == NSEventTypeLeftMouseUp) g_buttons &= ~1UL;
-        if (type == NSEventTypeRightMouseDown) g_buttons |= 2;
+        if (type == NSEventTypeRightMouseDown) g_buttons |= 2UL;
         if (type == NSEventTypeRightMouseUp) g_buttons &= ~2UL;
+        if (type == NSEventTypeOtherMouseDown && button >= 0 && button < 32) g_buttons |= (1UL << button);
+        if (type == NSEventTypeOtherMouseUp && button >= 0 && button < 32) g_buttons &= ~(1UL << button);
         post_on_queue(e);
     }
 }
 
 void hk_post_tablet_proximity(NSWindow *window, CGPoint location, BOOL entering, NSUInteger deviceType) {
     @autoreleasepool {
+        if (entering && deviceType != g_last_tablet_device) g_tablet_device_dirty = YES;
+        if (entering) g_tablet_was_active = YES;
         NSEvent *e = [NSEvent hk_eventWithType:NSEventTypeTabletProximity window:window location:location modifiers:g_modifiers clickCount:0 button:0];
         [e hk_withTabletPressure:0 tilt:NSZeroPoint rotation:0 deviceType:deviceType enteringProximity:entering isTablet:YES];
         post_on_queue(e);
@@ -2015,8 +2081,9 @@ void hk_post_tablet_proximity(NSWindow *window, CGPoint location, BOOL entering,
 
 void hk_post_scroll(NSWindow *window, CGPoint location, CGFloat dx, CGFloat dy, NSEventPhase phase) {
     @autoreleasepool {
+        BOOL precise = (phase != NSEventPhaseNone);
         NSEvent *e = [NSEvent hk_eventWithType:NSEventTypeScrollWheel window:window location:location modifiers:g_modifiers clickCount:0 button:0];
-        post_on_queue([e hk_withDeltaX:dx deltaY:dy precise:YES phase:phase]);
+        post_on_queue([e hk_withDeltaX:dx deltaY:dy precise:precise phase:phase]);
     }
 }
 
@@ -2025,6 +2092,14 @@ void hk_post_key(NSWindow *window, NSEventType type, unsigned short keycode, NSS
         g_modifiers = flags;
         NSEvent *e = [NSEvent hk_eventWithType:type window:window location:[window mouseLocationOutsideOfEventStream] modifiers:flags clickCount:0 button:0];
         post_on_queue([e hk_withKeyCode:keycode characters:chars ?: @"" unmodified:unmod ?: chars ?: @"" repeat:NO]);
+    }
+}
+
+void hk_post_flags_changed(NSWindow *window, NSEventModifierFlags flags) {
+    @autoreleasepool {
+        g_modifiers = flags;
+        NSEvent *e = [NSEvent hk_eventWithType:NSEventTypeFlagsChanged window:window location:[window mouseLocationOutsideOfEventStream] modifiers:flags clickCount:0 button:0];
+        post_on_queue(e);
     }
 }
 

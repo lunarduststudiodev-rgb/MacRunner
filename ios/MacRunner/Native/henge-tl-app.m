@@ -585,37 +585,78 @@ static NSWindow *window_at(double sx, double sy, CGPoint *local) {
 }
 
 static __weak NSWindow *g_grab; /* the window a drag started in keeps it */
+static uint32_t g_grab_buttons;
 
-void henge_tl_app_mouse(int type, double sx, double sy, int clicks, unsigned long flags) {
+static BOOL is_mouse_down(int type) {
+    return type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown;
+}
+static BOOL is_mouse_up(int type) {
+    return type == NSEventTypeLeftMouseUp || type == NSEventTypeRightMouseUp || type == NSEventTypeOtherMouseUp;
+}
+static BOOL is_mouse_drag(int type) {
+    return type == NSEventTypeLeftMouseDragged || type == NSEventTypeRightMouseDragged || type == NSEventTypeOtherMouseDragged;
+}
+static uint32_t grab_bit(int type, int button) {
+    if (button >= 0 && button < 32) return 1u << button;
+    if (type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp || type == NSEventTypeRightMouseDragged) return 2u;
+    if (type == NSEventTypeOtherMouseDown || type == NSEventTypeOtherMouseUp || type == NSEventTypeOtherMouseDragged) return 4u;
+    return 1u;
+}
+
+void henge_tl_app_mouse_button(int type, double sx, double sy, int clicks, unsigned long flags, int button) {
     CGPoint local = CGPointZero;
     NSWindow *w = nil;
-    if (g_grab && (type == NSEventTypeLeftMouseDragged || type == NSEventTypeLeftMouseUp)) {
+    if (g_grab && (is_mouse_drag(type) || is_mouse_up(type))) {
         w = g_grab;
         local = CGPointMake(sx - w.frame.origin.x, sy - w.frame.origin.y);
     } else {
         w = window_at(sx, sy, &local);
     }
-    if (getenv("HK_LOG_EVENTS") && type != NSEventTypeMouseMoved && type != NSEventTypeLeftMouseDragged)
-        fprintf(stderr, "henge: tl: mouse %d at %.0f,%.0f (%d clicks): %s\n", type, sx, sy, clicks, w ? "a window" : "no window there");
+    if (!w && (is_mouse_drag(type) || is_mouse_up(type))) {
+        w = NSApp.keyWindow ?: shown().lastObject;
+        if (w) local = CGPointMake(sx - w.frame.origin.x, sy - w.frame.origin.y);
+    }
+    if (getenv("HK_LOG_EVENTS") && type != NSEventTypeMouseMoved && !is_mouse_drag(type))
+        fprintf(stderr, "henge: tl: mouse %d (btn %d) at %.0f,%.0f (%d clicks): %s\n", type, button, sx, sy, clicks, w ? "a window" : "no window there");
     if (!w) return;
-    if (type == NSEventTypeLeftMouseDown) g_grab = w;
-    if (type == NSEventTypeLeftMouseUp) g_grab = nil;
-    hk_post_mouse(w, (NSEventType)type, local, flags, clicks);
+    if (is_mouse_down(type)) {
+        g_grab = w;
+        g_grab_buttons |= grab_bit(type, button);
+    }
+    if (is_mouse_up(type)) {
+        g_grab_buttons &= ~grab_bit(type, button);
+        if (!g_grab_buttons) g_grab = nil;
+    }
+    hk_post_mouse_button(w, (NSEventType)type, local, flags, clicks, button);
+}
+
+void henge_tl_app_mouse(int type, double sx, double sy, int clicks, unsigned long flags) {
+    henge_tl_app_mouse_button(type, sx, sy, clicks, flags, -1);
 }
 
 void henge_tl_app_tablet_mouse(int type, double sx, double sy, int clicks, unsigned long flags,
                                float pressure, double tilt_x, double tilt_y, float rotation, int device_type) {
     CGPoint local = CGPointZero;
     NSWindow *w = nil;
-    if (g_grab && (type == NSEventTypeLeftMouseDragged || type == NSEventTypeLeftMouseUp)) {
+    if (g_grab && (is_mouse_drag(type) || is_mouse_up(type))) {
         w = g_grab;
         local = CGPointMake(sx - w.frame.origin.x, sy - w.frame.origin.y);
     } else {
         w = window_at(sx, sy, &local);
     }
+    if (!w && (is_mouse_drag(type) || is_mouse_up(type))) {
+        w = NSApp.keyWindow ?: shown().lastObject;
+        if (w) local = CGPointMake(sx - w.frame.origin.x, sy - w.frame.origin.y);
+    }
     if (!w) return;
-    if (type == NSEventTypeLeftMouseDown) g_grab = w;
-    if (type == NSEventTypeLeftMouseUp) g_grab = nil;
+    if (is_mouse_down(type)) {
+        g_grab = w;
+        g_grab_buttons |= grab_bit(type, -1);
+    }
+    if (is_mouse_up(type)) {
+        g_grab_buttons &= ~grab_bit(type, -1);
+        if (!g_grab_buttons) g_grab = nil;
+    }
     hk_post_tablet_mouse(w, (NSEventType)type, local, flags, clicks, pressure, NSMakePoint(tilt_x, tilt_y), rotation, (NSUInteger)device_type);
 }
 
@@ -627,9 +668,12 @@ void henge_tl_app_tablet_proximity(double sx, double sy, int entering, int devic
 }
 
 void henge_tl_app_scroll(double sx, double sy, double dx, double dy, int phase) {
-    CGPoint local;
-    NSWindow *w = window_at(sx, sy, &local);
-    if (w) hk_post_scroll(w, local, dx, dy, (NSEventPhase)phase);
+    CGPoint local = CGPointZero;
+    NSWindow *w = window_at(sx, sy, &local) ?: NSApp.keyWindow ?: shown().lastObject;
+    if (w) {
+        if (!window_at(sx, sy, &local)) local = CGPointMake(sx - w.frame.origin.x, sy - w.frame.origin.y);
+        hk_post_scroll(w, local, dx, dy, (NSEventPhase)phase);
+    }
 }
 
 void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsigned long flags) {
@@ -637,6 +681,16 @@ void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsig
     if (!w) return;
     NSString *c = chars ? @(chars) : @"";
     hk_post_key(w, down ? NSEventTypeKeyDown : NSEventTypeKeyUp, keycode, c, c, flags);
+}
+
+void henge_tl_app_flags_changed(unsigned long flags) {
+    NSWindow *w = NSApp.keyWindow ?: shown().lastObject;
+    if (!w) return;
+    hk_post_flags_changed(w, flags);
+}
+
+uint64_t henge_tl_app_cursor_warp_sync(double *x, double *y) {
+    return hk_mouse_warp_sync(x, y);
 }
 
 extern int hk_cursor_is_hidden(void);

@@ -497,11 +497,14 @@ void hk_menu_cell_click(id cell, NSRect frame, NSView *view);
 void hk_menu_cancel(NSMenu *menu);
 NSMenuItem *hk_menu_highlighted(NSMenu *menu);
 void hk_post_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks);
+void hk_post_mouse_button(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks, NSInteger button);
 void hk_post_tablet_mouse(NSWindow *window, NSEventType type, CGPoint location, NSEventModifierFlags flags, NSInteger clicks,
                           float pressure, NSPoint tilt, float rotation, NSUInteger deviceType);
 void hk_post_tablet_proximity(NSWindow *window, CGPoint location, BOOL entering, NSUInteger deviceType);
 void hk_post_scroll(NSWindow *window, CGPoint location, CGFloat dx, CGFloat dy, NSEventPhase phase);
 void hk_post_key(NSWindow *window, NSEventType type, unsigned short keycode, NSString *chars, NSString *unmod, NSEventModifierFlags flags);
+void hk_post_flags_changed(NSWindow *window, NSEventModifierFlags flags);
+uint64_t hk_mouse_warp_sync(double *x, double *y);
 
 /* The application's windows that are on screen, back to front. */
 NSArray<NSWindow *> *hk_visible_windows(void);

@@ -7,7 +7,7 @@ import os
 /// A Mac app's screen (Mac apps with windows, experimental): the windows Henge's AppKit hands over, scaled to fit,
 /// with the Mac's pointer drawn over them, fingers as a trackpad (or, in touch mode, as a mouse where they land), and
 /// the iOS keyboard as a Mac keyboard.
-final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, UIPencilInteractionDelegate {
+final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UIPointerInteractionDelegate, UIPencilInteractionDelegate, UIScribbleInteractionDelegate {
     private var pointerInteractionRef: UIPointerInteraction?
     private var observers: [NSObjectProtocol] = []
     private var attachedMice: [GCMouse] = []
@@ -16,10 +16,17 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     private var lastGcClickAt = CGPoint.zero
     private var lastGcClickButton: Int = -1
     private var lastGcClickCount: Int32 = 1
+    private var lastWarpSeq: UInt64 = 0
+    private var warpedDuringDrag = false
+    private var lastUIKitPointerTime: CFTimeInterval = 0
+    private var lastGcScrollTime: CFTimeInterval = 0
+    private var hwModifierFlags: UInt = 0
+    private var activeModifiers: UInt { hwModifierFlags | sticky.flags }
     private var sawAppLock = false
     private var hasHostedUIViews = false
     private var pencilDeviceType: Int32 = 1 // 1 = NSPointingDeviceTypePen, 3 = NSPointingDeviceTypeEraser
     private var pencilInProximity = false
+    private var pencilHoverActive = false
     private var pencilActive = false
     private var lastPencilTapTime = Date.distantPast
     private var lastPencilTapAt = CGPoint.zero
@@ -86,11 +93,14 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
             g.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             addGestureRecognizer(g)
         }
-        // A mouse or trackpad attached to the device: its pointer is the Mac's pointer, its button held down drags,
-        // its other button right-clicks, its scrolling scrolls.
-        let wheel = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
-        wheel.allowedScrollTypesMask = .all
-        wheel.allowedTouchTypes = []
+        // A mouse or trackpad attached to the device: split discrete scroll wheel (zoom in Blender/3D apps) from
+        // continuous trackpad/Magic Mouse scrolling (smooth pan/scroll).
+        let discreteWheel = UIPanGestureRecognizer(target: self, action: #selector(discreteWheelScrolled(_:)))
+        discreteWheel.allowedScrollTypesMask = .discrete
+        discreteWheel.allowedTouchTypes = []
+        let continuousWheel = UIPanGestureRecognizer(target: self, action: #selector(continuousWheelScrolled(_:)))
+        continuousWheel.allowedScrollTypesMask = .continuous
+        continuousWheel.allowedTouchTypes = []
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         let pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(pencilHovered(_:)))
@@ -103,10 +113,15 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         let rightClick = UITapGestureRecognizer(target: self, action: #selector(rightClicked(_:)))
         rightClick.buttonMaskRequired = .secondary
         rightClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
-        for g in [wheel, hover, pencilHover, drag, click, rightClick] as [UIGestureRecognizer] { addGestureRecognizer(g) }
+        for g in [discreteWheel, continuousWheel, hover, pencilHover, drag, click, rightClick] as [UIGestureRecognizer] {
+            addGestureRecognizer(g)
+        }
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = self
         addInteraction(pencilInteraction)
+        // Disable iPadOS Scribble on this UIKeyInput canvas so Apple Pencil strokes aren't cancelled or turned into text.
+        let scribble = UIScribbleInteraction(delegate: self)
+        addInteraction(scribble)
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
         pinch.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         addGestureRecognizer(pinch)
@@ -114,6 +129,10 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         arrow.isHidden = true
         layer.addSublayer(arrow)
         applyMode()
+        sticky.onChange = { [weak self] _ in
+            guard let self else { return }
+            henge_tl_app_flags_changed(self.activeModifiers)
+        }
         inputAssistantItem.leadingBarButtonGroups = [] // no shortcut bar over the Mac's screen
         inputAssistantItem.trailingBarButtonGroups = []
         let pi = UIPointerInteraction(delegate: self)
@@ -200,6 +219,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         input.leftButton.pressedChangedHandler = nil
         input.rightButton?.pressedChangedHandler = nil
         input.middleButton?.pressedChangedHandler = nil
+        input.auxiliaryButtons?.forEach { $0.pressedChangedHandler = nil }
         input.scroll.valueChangedHandler = nil
     }
 
@@ -207,11 +227,17 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         guard let input = mouse.mouseInput, !attachedMice.contains(where: { $0 === mouse }) else { return }
         attachedMice.append(mouse)
         mouse.handlerQueue = .main
-        HengeLog.log("input", "macscreen mouse connected: \(mouse.vendorName ?? "?") (right=\(input.rightButton != nil), middle=\(input.middleButton != nil))")
+        HengeLog.log("input", "macscreen mouse connected: \(mouse.vendorName ?? "?") (right=\(input.rightButton != nil), middle=\(input.middleButton != nil), aux=\(input.auxiliaryButtons?.count ?? 0))")
         input.mouseMovedHandler = { [weak self] _, dx, dy in self?.gcMouseMoved(dx, dy) }
         input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in self?.gcMouseButton(0, pressed) }
         input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in self?.gcMouseButton(1, pressed) }
         input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in self?.gcMouseButton(2, pressed) }
+        if let aux = input.auxiliaryButtons {
+            for (idx, button) in aux.enumerated() where idx < 5 {
+                let num = 3 + idx
+                button.pressedChangedHandler = { [weak self] _, _, pressed in self?.gcMouseButton(num, pressed) }
+            }
+        }
         input.scroll.valueChangedHandler = { [weak self] _, x, y in self?.gcMouseScrolled(x, y) }
     }
 
@@ -222,37 +248,85 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         HengeLog.log("input", "macscreen mouse disconnected: \(mouse.vendorName ?? "?")")
     }
 
+    private func syncCursorIfWarped() {
+        var wx = 0.0, wy = 0.0
+        let seq = henge_tl_app_cursor_warp_sync(&wx, &wy)
+        if seq != lastWarpSeq {
+            lastWarpSeq = seq
+            if gcButtons != 0 { warpedDuringDrag = true }
+            moveCursor(to: CGPoint(x: wx, y: wy))
+        }
+    }
+
+    private func exitPencilProximityIfNeeded() {
+        if pencilInProximity && !pencilActive {
+            pencilInProximity = false
+            henge_tl_app_tablet_proximity(cursor.x, cursor.y, 0, pencilDeviceType)
+        }
+    }
+
+    private func activeDragEvent() -> (Int32, Int32) {
+        if (gcButtons & 1) != 0 { return (6, 0) }
+        if (gcButtons & 2) != 0 { return (7, 1) }
+        if (gcButtons & ~3) != 0 {
+            for b in 2..<8 where (gcButtons & (1 << b)) != 0 {
+                return (27, Int32(b))
+            }
+            return (27, 2)
+        }
+        return (5, 0)
+    }
+
     private func releaseGcButtons() {
-        for btn in 0..<3 where (gcButtons & (1 << btn)) != 0 {
+        for btn in 0..<8 where (gcButtons & (1 << btn)) != 0 {
             let upType: Int32 = btn == 0 ? 2 : btn == 1 ? 4 : 26
-            henge_tl_app_mouse(upType, cursor.x, cursor.y, 1, 0)
+            henge_tl_app_mouse_button(upType, cursor.x, cursor.y, 1, activeModifiers, Int32(btn))
         }
         gcButtons = 0
+        warpedDuringDrag = false
     }
 
     private func gcMouseMoved(_ dx: Float, _ dy: Float) {
+        exitPencilProximityIfNeeded()
         let appLocked = henge_tl_app_mouse_locked() != 0
-        guard PointerLock.isLocked || appLocked else { return }
+        let locked = PointerLock.isLocked || appLocked
+        if !locked {
+            // While hovering with no button held, UIHoverGestureRecognizer keeps cursor synced 1:1 with the iPadOS pointer.
+            // When any button is held (especially middle/right drag in Blender, or after a cursor wrap), iPadOS stops
+            // firing hover updates, so GCMouse relative deltas drive the drag smoothly.
+            guard gcButtons != 0 else { return }
+            syncCursorIfWarped()
+            if !warpedDuringDrag && CACurrentMediaTime() - lastUIKitPointerTime < 0.04 { return }
+        }
         if appLocked {
             arrow.isHidden = true
-            henge_tl_app_mouse_delta(Double(dx), Double(-dy), 0)
+            henge_tl_app_mouse_delta(Double(dx), Double(-dy), activeModifiers)
         } else {
-            moveCursor(to: CGPoint(x: cursor.x + CGFloat(dx), y: cursor.y + CGFloat(dy)))
-            let moveType: Int32 = (gcButtons & 1) != 0 ? 6 : (gcButtons & 2) != 0 ? 7 : (gcButtons & 4) != 0 ? 27 : 5
-            henge_tl_app_mouse(moveType, cursor.x, cursor.y, 0, 0)
+            syncCursorIfWarped()
+            let scale = 1.0 / max(zoom, 1.0)
+            moveCursor(to: CGPoint(x: cursor.x + CGFloat(dx) * scale, y: cursor.y + CGFloat(dy) * scale))
+            let (moveType, btn) = activeDragEvent()
+            henge_tl_app_mouse_button(moveType, cursor.x, cursor.y, 0, activeModifiers, btn)
         }
     }
 
     private func gcMouseButton(_ btn: Int, _ pressed: Bool) {
         /* GCMouse reports every hardware mouse/trackpad button, locked or not. The UIKit indirect-pointer tap
            gestures below are suppressed while a GCMouse is attached so clicks are not delivered twice. */
+        exitPencilProximityIfNeeded()
         let bit = 1 << btn
         if pressed {
             guard (gcButtons & bit) == 0 else { return }
             gcButtons |= bit
+            if btn >= 1 {
+                // UIKit does not deliver hover/touch updates while middle/right/side mouse buttons are held,
+                // so let gcMouseMoved take over immediately from pixel 1 of the drag.
+                lastUIKitPointerTime = 0
+            }
         } else {
             guard (gcButtons & bit) != 0 else { return }
             gcButtons &= ~bit
+            if gcButtons == 0 { warpedDuringDrag = false }
         }
         let type: Int32
         switch btn {
@@ -274,12 +348,16 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         } else {
             clicks = lastGcClickCount
         }
-        henge_tl_app_mouse(type, cursor.x, cursor.y, clicks, 0)
+        henge_tl_app_mouse_button(type, cursor.x, cursor.y, clicks, activeModifiers, Int32(btn))
     }
 
     private func gcMouseScrolled(_ x: Float, _ y: Float) {
-        guard x.isFinite, y.isFinite, (x != 0 || y != 0) else { return }
-        henge_tl_app_scroll(cursor.x, cursor.y, CGFloat(x) * 6.0, CGFloat(y) * 6.0, 0)
+        guard x.isFinite, y.isFinite, (abs(x) > 0.001 || abs(y) > 0.001) else { return }
+        exitPencilProximityIfNeeded()
+        lastGcScrollTime = CACurrentMediaTime()
+        let sx: Float = abs(y) > abs(x) * 3 ? 0 : x
+        let sy: Float = abs(x) > abs(y) * 3 ? 0 : y
+        henge_tl_app_scroll(cursor.x, cursor.y, CGFloat(sx) * 3.0, CGFloat(sy) * 3.0, 0)
     }
 
     private func applyMode() {
@@ -308,8 +386,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         if trackpad { followPointer() }
     }
 
-    private func pointerEvent(_ type: Int32, clicks: Int32 = 1, flags: UInt = 0) {
-        henge_tl_app_mouse(type, cursor.x, cursor.y, clicks, flags)
+    private func pointerEvent(_ type: Int32, clicks: Int32 = 1, flags: UInt? = nil) {
+        henge_tl_app_mouse(type, cursor.x, cursor.y, clicks, flags ?? activeModifiers)
     }
 
     // MARK: trackpad mode
@@ -529,9 +607,10 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     /// A point in this view to the Mac's screen (points, origin at the bottom left).
     private func mac(_ p: CGPoint) -> CGPoint { stage.convert(p, from: layer) }
 
-    private func mouse(_ type: Int32, _ p: CGPoint, clicks: Int32 = 1, flags: UInt = 0) {
+    private func mouse(_ type: Int32, _ p: CGPoint, clicks: Int32 = 1, flags: UInt? = nil) {
+        exitPencilProximityIfNeeded()
         moveCursor(to: mac(p))
-        henge_tl_app_mouse(type, cursor.x, cursor.y, clicks, flags)
+        henge_tl_app_mouse(type, cursor.x, cursor.y, clicks, flags ?? activeModifiers)
     }
 
     @objc private func tapped(_ g: UITapGestureRecognizer) {
@@ -570,12 +649,13 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
 
     /// A key of the row (esc, tab, an arrow), with the modifiers held for it.
     func typeSpecial(_ code: UInt16, _ chars: String) {
-        key(code, chars, flags: sticky.flags)
+        key(code, chars, flags: activeModifiers)
         sticky.clear()
     }
 
     @objc private func doubleTapped(_ g: UITapGestureRecognizer) {
         let p = g.location(in: self)
+        mouse(5, p, clicks: 0)
         mouse(1, p, clicks: 1)
         mouse(2, p, clicks: 1)
         mouse(1, p, clicks: 2)
@@ -585,7 +665,9 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     @objc private func panned(_ g: UIPanGestureRecognizer) {
         let p = g.location(in: self)
         switch g.state {
-        case .began: mouse(1, p)
+        case .began:
+            mouse(5, p, clicks: 0)
+            mouse(1, p)
         case .changed: mouse(6, p)
         case .ended, .cancelled, .failed: mouse(2, p)
         default: break
@@ -594,7 +676,6 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
 
     private var lastScroll = CGPoint.zero
     @objc private func scrolled(_ g: UIPanGestureRecognizer) {
-        if g.allowedTouchTypes.isEmpty && (PointerLock.isLocked || !attachedMice.isEmpty) { return }
         let t = g.translation(in: self), p = mac(g.location(in: self))
         let phase: Int32 = g.state == .began ? 1 : (g.state == .ended || g.state == .cancelled) ? 8 : 4
         if g.state == .began { lastScroll = .zero }
@@ -603,9 +684,38 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         lastScroll = t
     }
 
+    @objc private func discreteWheelScrolled(_ g: UIPanGestureRecognizer) {
+        if PointerLock.isLocked || CACurrentMediaTime() - lastGcScrollTime < 0.25 { return }
+        guard g.state == .began || g.state == .changed else { return }
+        let t = g.translation(in: self)
+        g.setTranslation(.zero, in: self)
+        guard abs(t.x) > 0.01 || abs(t.y) > 0.01 else { return }
+        exitPencilProximityIfNeeded()
+        let p = mac(g.location(in: self))
+        moveCursor(to: p)
+        let s = max(shown, 0.01)
+        let sx: CGFloat = abs(t.y) > abs(t.x) * 3 ? 0 : t.x / s
+        let sy: CGFloat = abs(t.x) > abs(t.y) * 3 ? 0 : t.y / s
+        henge_tl_app_scroll(cursor.x, cursor.y, sx, sy, 0)
+    }
+
+    private var lastContinuousScroll = CGPoint.zero
+    @objc private func continuousWheelScrolled(_ g: UIPanGestureRecognizer) {
+        if PointerLock.isLocked || CACurrentMediaTime() - lastGcScrollTime < 0.25 { return }
+        exitPencilProximityIfNeeded()
+        let t = g.translation(in: self), p = mac(g.location(in: self))
+        moveCursor(to: p)
+        let phase: Int32 = g.state == .began ? 1 : (g.state == .ended || g.state == .cancelled) ? 8 : 4
+        if g.state == .began { lastContinuousScroll = .zero }
+        let s = max(shown, 0.01)
+        henge_tl_app_scroll(cursor.x, cursor.y, (t.x - lastContinuousScroll.x) * 3.0 / s, (t.y - lastContinuousScroll.y) * 3.0 / s, phase)
+        lastContinuousScroll = t
+    }
+
     @objc private func pressed(_ g: UILongPressGestureRecognizer) {
         guard g.state == .began else { return }
         let p = g.location(in: self)
+        mouse(5, p, clicks: 0)
         mouse(3, p)
         mouse(4, p)
     }
@@ -613,10 +723,14 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     @objc private func hovered(_ g: UIHoverGestureRecognizer) {
         if PointerLock.isLocked || (henge_tl_app_mouse_locked() != 0 && !attachedMice.isEmpty) { return }
         if g.state == .began || g.state == .changed {
+            exitPencilProximityIfNeeded()
+            syncCursorIfWarped()
+            if warpedDuringDrag { return }
+            lastUIKitPointerTime = CACurrentMediaTime()
             let p = g.location(in: self)
             moveCursor(to: mac(p))
-            let type: Int32 = (gcButtons & 1) != 0 ? 6 : (gcButtons & 2) != 0 ? 7 : (gcButtons & 4) != 0 ? 27 : 5
-            henge_tl_app_mouse(type, cursor.x, cursor.y, 0, 0)
+            let (type, btn) = activeDragEvent()
+            henge_tl_app_mouse_button(type, cursor.x, cursor.y, 0, activeModifiers, btn)
             arrow.isHidden = true // a mouse or trackpad shows its own pointer
         }
     }
@@ -625,7 +739,9 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         if PointerLock.isLocked || !attachedMice.isEmpty { return }
         let p = g.location(in: self)
         switch g.state {
-        case .began: mouse(1, p)
+        case .began:
+            mouse(5, p, clicks: 0)
+            mouse(1, p)
         case .changed: mouse(6, p)
         case .ended, .cancelled, .failed: mouse(2, p)
         default: break
@@ -635,21 +751,37 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     @objc private func rightClicked(_ g: UITapGestureRecognizer) {
         if PointerLock.isLocked || !attachedMice.isEmpty { return }
         let p = g.location(in: self)
+        mouse(5, p, clicks: 0)
         mouse(3, p)
         mouse(4, p)
     }
 
     // MARK: Apple Pencil (pressure, tilt, azimuth, barrel roll, hover, double-tap, squeeze)
 
+    func scribbleInteraction(_ interaction: UIScribbleInteraction, shouldBeginAt location: CGPoint) -> Bool {
+        false
+    }
+
     private func pencilTilt(altitude: CGFloat, azimuth: CGVector) -> (Double, Double) {
         let mag = cos(altitude) // 0 when upright (pi/2), 1 when flat (0)
         return (Double(azimuth.dx * mag), Double(-azimuth.dy * mag))
     }
 
-    private func pencilTouchParams(_ touch: UITouch) -> (pressure: Float, tiltX: Double, tiltY: Double, rotation: Float) {
-        let pressure: Float = touch.maximumPossibleForce > 0
-            ? Float(min(max(touch.force / touch.maximumPossibleForce, 0), 1))
-            : 1.0
+    private func pencilTouchParams(_ touch: UITouch, isDown: Bool = false, isUp: Bool = false) -> (pressure: Float, tiltX: Double, tiltY: Double, rotation: Float) {
+        let pressure: Float
+        if isUp {
+            pressure = 0.0
+        } else if touch.maximumPossibleForce > 0 {
+            let raw = Float(min(max(touch.force / touch.maximumPossibleForce, 0), 1))
+            if isDown && raw < 0.01 {
+                // On iPadOS, touch.force on frame 0 (touchesBegan) is frequently 0.0 until estimated force updates arrive.
+                pressure = 0.15
+            } else {
+                pressure = raw > 0 ? powf(raw, 0.75) : 0.0
+            }
+        } else {
+            pressure = 1.0
+        }
         let (tx, ty) = pencilTilt(altitude: touch.altitudeAngle, azimuth: touch.azimuthUnitVector(in: self))
         var rotation: Float = 0
         if #available(iOS 17.5, *) {
@@ -661,46 +793,81 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     private func sendPencilTouch(_ touch: UITouch, type: Int32, clicks: Int32) {
         let p = touch.preciseLocation(in: self)
         moveCursor(to: mac(p))
-        let params = pencilTouchParams(touch)
-        henge_tl_app_tablet_mouse(type, cursor.x, cursor.y, clicks, sticky.flags,
+        let params = pencilTouchParams(touch, isDown: type == 1, isUp: type == 2)
+        henge_tl_app_tablet_mouse(type, cursor.x, cursor.y, clicks, activeModifiers,
                                   params.pressure, params.tiltX, params.tiltY, params.rotation, pencilDeviceType)
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         var handled = false
-        for touch in touches where touch.type == .pencil {
-            handled = true
-            pencilActive = true
-            let p = touch.preciseLocation(in: self)
-            let m = mac(p)
-            if !pencilInProximity {
-                pencilInProximity = true
-                henge_tl_app_tablet_proximity(m.x, m.y, 1, pencilDeviceType)
+        for touch in touches {
+            if touch.type == .pencil {
+                handled = true
+                pencilActive = true
+                let p = touch.preciseLocation(in: self)
+                moveCursor(to: mac(p))
+                if !pencilInProximity {
+                    pencilInProximity = true
+                    henge_tl_app_tablet_proximity(cursor.x, cursor.y, 1, pencilDeviceType)
+                }
+                // Always deliver MouseMoved to the touch location before LeftMouseDown so apps like Blender
+                // (whose GHOST_EventButton has no coordinates) click/start strokes at the exact Pencil point
+                // even on iPads without Apple Pencil Hover.
+                let moveParams = pencilTouchParams(touch)
+                henge_tl_app_tablet_mouse(5 /* MouseMoved */, cursor.x, cursor.y, 0, activeModifiers,
+                                          0, moveParams.tiltX, moveParams.tiltY, moveParams.rotation, pencilDeviceType)
+                let now = Date()
+                if now.timeIntervalSince(lastPencilTapTime) <= 0.4 &&
+                    hypot(p.x - lastPencilTapAt.x, p.y - lastPencilTapAt.y) <= 18 {
+                    pencilClickCount += 1
+                } else {
+                    pencilClickCount = 1
+                }
+                lastPencilTapTime = now
+                lastPencilTapAt = p
+                sendPencilTouch(touch, type: 1 /* LeftMouseDown */, clicks: pencilClickCount)
+            } else if touch.type == .indirectPointer && !PointerLock.isLocked && henge_tl_app_mouse_locked() == 0 && !attachedMice.isEmpty {
+                syncCursorIfWarped()
+                if !warpedDuringDrag {
+                    lastUIKitPointerTime = CACurrentMediaTime()
+                    moveCursor(to: mac(touch.preciseLocation(in: self)))
+                }
             }
-            let now = Date()
-            if now.timeIntervalSince(lastPencilTapTime) <= 0.4 &&
-                hypot(p.x - lastPencilTapAt.x, p.y - lastPencilTapAt.y) <= 18 {
-                pencilClickCount += 1
-            } else {
-                pencilClickCount = 1
-            }
-            lastPencilTapTime = now
-            lastPencilTapAt = p
-            sendPencilTouch(touch, type: 1 /* LeftMouseDown */, clicks: pencilClickCount)
         }
         if !handled { super.touchesBegan(touches, with: event) }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         var handled = false
-        for touch in touches where touch.type == .pencil {
-            handled = true
-            let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
-            for sample in coalesced {
-                sendPencilTouch(sample, type: 6 /* LeftMouseDragged */, clicks: pencilClickCount)
+        for touch in touches {
+            if touch.type == .pencil {
+                handled = true
+                let coalesced = event?.coalescedTouches(for: touch) ?? [touch]
+                for sample in coalesced {
+                    sendPencilTouch(sample, type: 6 /* LeftMouseDragged */, clicks: pencilClickCount)
+                }
+            } else if touch.type == .indirectPointer && !PointerLock.isLocked && henge_tl_app_mouse_locked() == 0 && !attachedMice.isEmpty {
+                syncCursorIfWarped()
+                if !warpedDuringDrag {
+                    let m = mac(touch.preciseLocation(in: self))
+                    if hypot(m.x - cursor.x, m.y - cursor.y) > 0.1 {
+                        lastUIKitPointerTime = CACurrentMediaTime()
+                        moveCursor(to: m)
+                        let (moveType, btn) = activeDragEvent()
+                        henge_tl_app_mouse_button(moveType, cursor.x, cursor.y, 0, activeModifiers, btn)
+                    }
+                }
             }
         }
         if !handled { super.touchesMoved(touches, with: event) }
+    }
+
+    override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
+        super.touchesEstimatedPropertiesUpdated(touches)
+        guard pencilActive else { return }
+        for touch in touches where touch.type == .pencil {
+            sendPencilTouch(touch, type: 6 /* LeftMouseDragged */, clicks: pencilClickCount)
+        }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -709,6 +876,10 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
             handled = true
             sendPencilTouch(touch, type: 2 /* LeftMouseUp */, clicks: pencilClickCount)
             pencilActive = false
+            if !pencilHoverActive && pencilInProximity {
+                pencilInProximity = false
+                henge_tl_app_tablet_proximity(cursor.x, cursor.y, 0, pencilDeviceType)
+            }
         }
         if !handled { super.touchesEnded(touches, with: event) }
     }
@@ -719,6 +890,10 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
             handled = true
             sendPencilTouch(touch, type: 2 /* LeftMouseUp */, clicks: pencilClickCount)
             pencilActive = false
+            if !pencilHoverActive && pencilInProximity {
+                pencilInProximity = false
+                henge_tl_app_tablet_proximity(cursor.x, cursor.y, 0, pencilDeviceType)
+            }
         }
         if !handled { super.touchesCancelled(touches, with: event) }
     }
@@ -733,19 +908,22 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         }
         switch g.state {
         case .began:
+            pencilHoverActive = true
             if !pencilInProximity {
                 pencilInProximity = true
                 henge_tl_app_tablet_proximity(cursor.x, cursor.y, 1, pencilDeviceType)
             }
-            henge_tl_app_tablet_mouse(5 /* MouseMoved */, cursor.x, cursor.y, 0, sticky.flags,
+            henge_tl_app_tablet_mouse(5 /* MouseMoved */, cursor.x, cursor.y, 0, activeModifiers,
                                       0, tx, ty, rotation, pencilDeviceType)
         case .changed:
+            pencilHoverActive = true
             if !pencilActive {
-                henge_tl_app_tablet_mouse(5 /* MouseMoved */, cursor.x, cursor.y, 0, sticky.flags,
+                henge_tl_app_tablet_mouse(5 /* MouseMoved */, cursor.x, cursor.y, 0, activeModifiers,
                                           0, tx, ty, rotation, pencilDeviceType)
             }
         case .ended, .cancelled:
-            if pencilInProximity {
+            pencilHoverActive = false
+            if pencilInProximity && !pencilActive {
                 pencilInProximity = false
                 henge_tl_app_tablet_proximity(cursor.x, cursor.y, 0, pencilDeviceType)
             }
@@ -822,8 +1000,8 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     }
 
     /// A hardware keyboard: every key with its Mac key code, held as long as it is held, with its modifiers (Command
-    /// shortcuts included). Not passed on, so the text path (insertText) doesn't type it a second time.
-    /// When hosting a native WKWebView/UIView (e.g. Tauri/DBX), pass all hardware presses straight to UIKit.
+    /// shortcuts included). Standalone modifier presses send NSEventTypeFlagsChanged so Shift+MMB / Ctrl+MMB / Alt+LMB
+    /// work in Blender and other Mac apps.
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if hasHostedUIViews {
             super.pressesBegan(presses, with: event)
@@ -831,8 +1009,15 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         }
         var rest = Set<UIPress>()
         for p in presses {
-            guard let k = p.key, let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
-            henge_tl_app_key(1, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            guard let k = p.key else { rest.insert(p); continue }
+            if let mod = MacKeys.modifierFlag(for: k.keyCode) {
+                hwModifierFlags = MacKeys.flags(k.modifierFlags) | mod
+                henge_tl_app_flags_changed(activeModifiers)
+                continue
+            }
+            guard let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
+            hwModifierFlags = MacKeys.flags(k.modifierFlags)
+            henge_tl_app_key(1, code.0, MacKeys.chars(k, code), activeModifiers)
         }
         if !rest.isEmpty { super.pressesBegan(rest, with: event) }
     }
@@ -844,8 +1029,15 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         }
         var rest = Set<UIPress>()
         for p in presses {
-            guard let k = p.key, let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
-            henge_tl_app_key(0, code.0, MacKeys.chars(k, code), MacKeys.flags(k.modifierFlags))
+            guard let k = p.key else { rest.insert(p); continue }
+            if let mod = MacKeys.modifierFlag(for: k.keyCode) {
+                hwModifierFlags = MacKeys.flags(k.modifierFlags) & ~mod
+                henge_tl_app_flags_changed(activeModifiers)
+                continue
+            }
+            guard let code = MacKeys.hid(k.keyCode) else { rest.insert(p); continue }
+            hwModifierFlags = MacKeys.flags(k.modifierFlags)
+            henge_tl_app_key(0, code.0, MacKeys.chars(k, code), activeModifiers)
         }
         if !rest.isEmpty { super.pressesEnded(rest, with: event) }
     }
@@ -862,8 +1054,17 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
 /// Modifiers tapped on the key row: held for the next key, then let go (AppKit's flag bits).
 final class MacStickyKeys: ObservableObject {
     @Published private(set) var flags: UInt = 0
-    func toggle(_ flag: UInt) { flags ^= flag }
-    func clear() { if flags != 0 { flags = 0 } }
+    var onChange: ((UInt) -> Void)?
+    func toggle(_ flag: UInt) {
+        flags ^= flag
+        onChange?(flags)
+    }
+    func clear() {
+        if flags != 0 {
+            flags = 0
+            onChange?(0)
+        }
+    }
 }
 
 /// The row over the iOS keyboard on a Mac app's screen.
@@ -988,8 +1189,20 @@ enum MacKeys {
         return k.characters
     }
 
+    static func modifierFlag(for usage: UIKeyboardHIDUsage) -> UInt? {
+        switch usage {
+        case .keyboardCapsLock: return 1 << 16
+        case .keyboardLeftShift, .keyboardRightShift: return 1 << 17
+        case .keyboardLeftControl, .keyboardRightControl: return 1 << 18
+        case .keyboardLeftAlt, .keyboardRightAlt: return 1 << 19
+        case .keyboardLeftGUI, .keyboardRightGUI: return 1 << 20
+        default: return nil
+        }
+    }
+
     static func flags(_ m: UIKeyModifierFlags) -> UInt {
         var f: UInt = 0
+        if m.contains(.alphaShift) { f |= 1 << 16 }
         if m.contains(.shift) { f |= 1 << 17 }
         if m.contains(.control) { f |= 1 << 18 }
         if m.contains(.alternate) { f |= 1 << 19 }

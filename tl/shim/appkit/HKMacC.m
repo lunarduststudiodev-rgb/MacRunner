@@ -553,6 +553,25 @@ HK_FN(HKCGError, CGWarpMouseCursorPosition, (CGPoint point)) {
     hk_mouse_warped(CGPointMake(point.x, s.height - point.y));
     return 0;
 }
+HK_FN(HKCGError, CGDisplayMoveCursorToPoint, (uint32_t display, CGPoint point)) {
+    (void)display;
+    CGSize s = hk_presenter()->screen_size;
+    hk_mouse_warped(CGPointMake(point.x, s.height - point.y));
+    return 0;
+}
+HK_FN(uint32_t, GetCurrentEventButtonState, (void)) {
+    return (uint32_t)[NSEvent pressedMouseButtons];
+}
+HK_FN(uint32_t, GetCurrentEventKeyModifiers, (void)) {
+    NSEventModifierFlags f = [NSEvent modifierFlags];
+    uint32_t m = 0;
+    if (f & NSEventModifierFlagCommand)  m |= (1u << 8);  /* cmdKey */
+    if (f & NSEventModifierFlagShift)    m |= (1u << 9);  /* shiftKey */
+    if (f & NSEventModifierFlagCapsLock) m |= (1u << 10); /* alphaLock */
+    if (f & NSEventModifierFlagOption)   m |= (1u << 11); /* optionKey */
+    if (f & NSEventModifierFlagControl)  m |= (1u << 12); /* controlKey */
+    return m;
+}
 HK_FN(HKCGError, CGAssociateMouseAndMouseCursorPosition, (uint32_t connected)) {
     int want = connected ? 0 : 1;
     if (want != hk_mouse_disassociated && g_hk_cursor_logs++ < 40)
@@ -600,11 +619,21 @@ HK_FN(int64_t, CGEventGetIntegerValueField, (void *event, uint32_t field)) {
     case 5: return (int64_t)lround(e.deltaY);                        /* kCGMouseEventDeltaY */
     case 9: return e.keyCode;                                        /* kCGKeyboardEventKeycode */
     case 8: return e.isARepeat;                                      /* kCGKeyboardEventAutorepeat */
-    case 11: { double v = e.scrollingDeltaY; int64_t n = (int64_t)lround(v / 10); return n ? n : (v >= 0.5 ? 1 : (v <= -0.5 ? -1 : 0)); } /* kCGScrollWheelEventDeltaAxis1 */
-    case 12: { double v = e.scrollingDeltaX; int64_t n = (int64_t)lround(v / 10); return n ? n : (v >= 0.5 ? 1 : (v <= -0.5 ? -1 : 0)); } /* kCGScrollWheelEventDeltaAxis2 */
+    case 11: { /* kCGScrollWheelEventDeltaAxis1 */
+        double v = e.scrollingDeltaY;
+        if (!e.hasPreciseScrollingDeltas) return v > 0 ? (int64_t)ceil(v) : (v < 0 ? (int64_t)floor(v) : 0);
+        int64_t n = (int64_t)lround(v / 10);
+        return n ? n : (v >= 0.5 ? 1 : (v <= -0.5 ? -1 : 0));
+    }
+    case 12: { /* kCGScrollWheelEventDeltaAxis2 */
+        double v = e.scrollingDeltaX;
+        if (!e.hasPreciseScrollingDeltas) return v > 0 ? (int64_t)ceil(v) : (v < 0 ? (int64_t)floor(v) : 0);
+        int64_t n = (int64_t)lround(v / 10);
+        return n ? n : (v >= 0.5 ? 1 : (v <= -0.5 ? -1 : 0));
+    }
     case 88: return e.hasPreciseScrollingDeltas;                     /* kCGScrollWheelEventIsContinuous */
-    case 93: return (int64_t)(e.scrollingDeltaY / 10 * 65536);       /* kCGScrollWheelEventFixedPtDeltaAxis1 */
-    case 94: return (int64_t)(e.scrollingDeltaX / 10 * 65536);       /* kCGScrollWheelEventFixedPtDeltaAxis2 */
+    case 93: return (int64_t)((e.hasPreciseScrollingDeltas ? e.scrollingDeltaY / 10 : e.scrollingDeltaY) * 65536); /* kCGScrollWheelEventFixedPtDeltaAxis1 */
+    case 94: return (int64_t)((e.hasPreciseScrollingDeltas ? e.scrollingDeltaX / 10 : e.scrollingDeltaX) * 65536); /* kCGScrollWheelEventFixedPtDeltaAxis2 */
     case 96: return (int64_t)lround(e.scrollingDeltaY);              /* kCGScrollWheelEventPointDeltaAxis1 */
     case 97: return (int64_t)lround(e.scrollingDeltaX);              /* kCGScrollWheelEventPointDeltaAxis2 */
     case 99: return e.phase;                                         /* kCGScrollWheelEventScrollPhase */

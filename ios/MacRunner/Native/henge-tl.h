@@ -86,12 +86,15 @@ double henge_tl_app_screen_height(void);
 /* Input in screen points, origin at the bottom left. type is AppKit's NSEventType (1 left down, 2 left up, 5 moved,
    6 left dragged, 3/4 right down/up); phase is NSEventPhase; flags AppKit's modifier flags. */
 void henge_tl_app_mouse(int type, double x, double y, int clicks, unsigned long flags);
+void henge_tl_app_mouse_button(int type, double x, double y, int clicks, unsigned long flags, int button);
 void henge_tl_app_tablet_mouse(int type, double x, double y, int clicks, unsigned long flags,
                                float pressure, double tilt_x, double tilt_y, float rotation, int device_type);
 void henge_tl_app_tablet_proximity(double x, double y, int entering, int device_type);
 void henge_tl_app_scroll(double x, double y, double dx, double dy, int phase);
 void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsigned long flags);
+void henge_tl_app_flags_changed(unsigned long flags);
 void henge_tl_app_mouse_delta(double dx, double dy, unsigned long flags);
+uint64_t henge_tl_app_cursor_warp_sync(double *x, double *y);
 int henge_tl_app_cursor_hidden(void);
 int henge_tl_app_mouse_locked(void);
 void henge_tl_app_on_cursor_change(void (*callback)(void));
