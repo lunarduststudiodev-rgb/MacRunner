@@ -234,6 +234,13 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
         g_presenter.window_changed = window_changed;
         hk_set_presenter(&g_presenter);
 #if !TARGET_OS_OSX
+        extern void hk_swiftui_app_main(void);
+        extern void hk_swiftui_color_from_nscolor(void);
+        extern void hk_swiftui_image_from_nsimage(void);
+        extern void hk_swiftui_set_callbacks(void *app_main_fn, void *color_fn, void *image_fn);
+        hk_swiftui_set_callbacks((void *)&hk_swiftui_app_main,
+                                 (void *)&hk_swiftui_color_from_nscolor,
+                                 (void *)&hk_swiftui_image_from_nsimage);
         /* AppKit's font methods onto UIKit's font class (only those it lacks), now that a Mac app runs. Not on a Mac:
            there CoreText fonts are plain CF objects, and macOS's UIFoundation would take them for AppKit's. */
         hk_font_adopt(nil);

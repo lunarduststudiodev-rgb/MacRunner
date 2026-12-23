@@ -1,3 +1,5 @@
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
 #import <stdint.h>
 #import "Native/henge-ios-jit.h"
 #import "Native/HuskRPPairing.h"
@@ -9,3 +11,8 @@ uint64_t henge_available_memory(void);
 uint64_t henge_tl_frame_count(void);
 int henge_vm_can_no_footprint(void);
 void tl_gap_dump_fd(int fd);
+
+CGColorRef hk_object_cgcolor(id obj) CF_RETURNS_NOT_RETAINED;
+CGImageRef hk_object_cgimage(id obj) CF_RETURNS_NOT_RETAINED;
+void hk_swiftui_mount_hosted_view(void *ui_view_ptr);
+void hk_swiftui_run_app(void);

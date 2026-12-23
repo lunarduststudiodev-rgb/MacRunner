@@ -224,6 +224,8 @@ void hk_add_fallback(Class cls);
 - (CALayer *)makeBackingLayer;
 - (void)layout;
 - (void)layoutSubtreeIfNeeded;
+- (void)updateConstraints;
+- (void)updateConstraintsForSubtreeIfNeeded;
 - (void)viewWillMoveToWindow:(NSWindow *)window;
 - (void)viewDidMoveToWindow;
 - (void)viewWillMoveToSuperview:(NSView *)superview;
@@ -274,6 +276,9 @@ void hk_add_fallback(Class cls);
 @property(nonatomic, strong) NSAppearance *appearance;
 @property(nonatomic, readonly) NSAppearance *effectiveAppearance;
 @property(nonatomic, readonly) NSEvent *currentEvent;
+@property(nonatomic, getter=isDocumentEdited) BOOL documentEdited;
+@property(nonatomic, copy) NSString *representedFilename;
+@property(nonatomic, copy) NSURL *representedURL;
 - (void)setFrame:(NSRect)frame display:(BOOL)display;
 - (void)setFrame:(NSRect)frame display:(BOOL)display animate:(BOOL)animate;
 - (void)setFrameOrigin:(NSPoint)origin;
@@ -311,6 +316,8 @@ void hk_add_fallback(Class cls);
 - (void)invalidateShadow;
 - (void)displayIfNeeded;
 - (void)display;
+- (void)layoutIfNeeded;
+- (void)updateConstraintsIfNeeded;
 - (BOOL)isOnActiveSpace;
 - (BOOL)isZoomed;
 - (BOOL)isMiniaturized;
@@ -499,6 +506,8 @@ void hk_post_key(NSWindow *window, NSEventType type, unsigned short keycode, NSS
 /* The application's windows that are on screen, back to front. */
 NSArray<NSWindow *> *hk_visible_windows(void);
 NSArray *hk_hosted_uiviews(void);
+void hk_register_hosted_uiview(id view);
+BOOL hk_load_nib_named(NSBundle *bundle, NSString *name, id owner, NSArray **topLevelObjects);
 
 /* ---- binding: what Henge's AppKit answers for a symbol a program imports from AppKit (and the Mac-only C
    libraries handled here: Carbon, ApplicationServices, CoreVideo's display link, CoreGraphics's displays) ---- */

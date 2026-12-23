@@ -1625,8 +1625,10 @@ static NSInteger g_spell_tag;
 - (NSBundle *)nibBundle { return _nibBundle; }
 /* There are no nibs here: a view controller that does not make its own view gets an empty one. */
 - (void)loadView {
-    if (_nibName) hk_log("NSViewController: nib \"%s\" not loaded", _nibName.UTF8String);
-    self.view = [[NSView alloc] initWithFrame:NSZeroRect];
+    if (_nibName.length) {
+        hk_load_nib_named(_nibBundle ?: hk_app_bundle(), _nibName, self, NULL);
+    }
+    if (!_view) self.view = [[NSView alloc] initWithFrame:NSZeroRect];
 }
 - (NSView *)view {
     if (!_view) {
@@ -1761,7 +1763,15 @@ static NSInteger g_spell_tag;
         _nibName = nil; /* tried once */
         [self windowWillLoad];
         [self loadWindow];
-        hk_log("NSWindowController: nib \"%s\" not loaded", nib.UTF8String);
+        if (!_window && nib.length) {
+            NSArray *objs = nil;
+            hk_load_nib_named(hk_app_bundle(), nib, _owner ?: self, &objs);
+            if (!_window) {
+                for (id o in objs) {
+                    if ([o isKindOfClass:[NSWindow class]]) { self.window = o; break; }
+                }
+            }
+        }
         if (_window) [self windowDidLoad];
     }
     return _window;

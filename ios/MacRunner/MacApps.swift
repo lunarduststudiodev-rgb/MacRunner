@@ -44,8 +44,8 @@ struct MacApp: Identifiable, Hashable {
             return ("Run Without macOS (Experimental)",
                     "Headless command-line tool: iDream can load and run it directly without booting a virtual machine.")
         case HENGE_TL_SWIFTUI.rawValue:
-            return ("Not Yet Supported: SwiftUI App",
-                    "Standalone execution for the SwiftUI components used by this app is not yet complete. Open it inside a virtual Mac instead.")
+            return ("Experimental: SwiftUI App",
+                    "MacRunner bridges macOS SwiftUI scenes and hosting views natively onto iOS; macOS-only modifiers fall back safely.")
         case HENGE_TL_CATALYST.rawValue:
             return ("Not Yet Supported: Mac Catalyst App",
                     "Standalone window translation is still in development. Open it inside a virtual Mac instead.")

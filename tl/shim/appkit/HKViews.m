@@ -19,6 +19,54 @@
 - (void)showWindow:(id)sender;
 @end
 
+@protocol HKViewsDelegateMethods <NSObject>
+@optional
+- (void)tabView:(id)tabView willSelectTabViewItem:(id)item;
+- (void)tabView:(id)tabView didSelectTabViewItem:(id)item;
+- (NSInteger)numberOfRowsInTableView:(id)tableView;
+- (id)tableView:(id)tableView objectValueForTableColumn:(id)col row:(NSInteger)row;
+- (NSView *)tableView:(id)tableView viewForTableColumn:(id)col row:(NSInteger)row;
+- (void)tableViewSelectionDidChange:(NSNotification *)notification;
+- (void)textDidChange:(NSNotification *)notification;
+@end
+
+static void hk_views_draw_text(NSString *s, NSFont *font, NSColor *color, NSRect rect, BOOL centered, BOOL wraps) {
+    NSGraphicsContext *g = [NSGraphicsContext currentContext];
+    CGContextRef c = g.CGContext;
+    if (!c || !s.length || NSIsEmptyRect(rect)) return;
+    CGContextSaveGState(c);
+    if (g.isFlipped) {
+        CGContextTranslateCTM(c, 0, NSMaxY(rect) + NSMinY(rect));
+        CGContextScaleCTM(c, 1, -1);
+    }
+    CGContextSetTextMatrix(c, CGAffineTransformIdentity);
+    NSDictionary *attrs = @{
+        (id)kCTFontAttributeName : font ?: [NSFont systemFontOfSize:13],
+        (id)kCTForegroundColorAttributeName : (__bridge id)(color ?: [NSColor whiteColor]).CGColor,
+    };
+    CFAttributedStringRef a = CFAttributedStringCreate(NULL, (__bridge CFStringRef)s, (__bridge CFDictionaryRef)attrs);
+    if (wraps) {
+        CTFramesetterRef fs = CTFramesetterCreateWithAttributedString(a);
+        CGPathRef path = CGPathCreateWithRect(rect, NULL);
+        CTFrameRef frame = CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), path, NULL);
+        CTFrameDraw(frame, c);
+        CFRelease(frame);
+        CGPathRelease(path);
+        CFRelease(fs);
+    } else {
+        CTLineRef line = CTLineCreateWithAttributedString(a);
+        CGFloat asc = 0, desc = 0, lead = 0;
+        double w = CTLineGetTypographicBounds(line, &asc, &desc, &lead);
+        CGFloat x = centered ? (rect.origin.x + MAX(0, (rect.size.width - (CGFloat)w) * 0.5)) : rect.origin.x;
+        CGFloat y = rect.origin.y + (rect.size.height - (asc + desc)) * 0.5 + desc;
+        CGContextSetTextPosition(c, x, y);
+        CTLineDraw(line, c);
+        CFRelease(line);
+    }
+    CFRelease(a);
+    CGContextRestoreGState(c);
+}
+
 /* ================================================================ containers */
 
 @interface NSClipView : NSView
@@ -213,32 +261,77 @@
 - (NSArray<NSTabViewItem *> *)tabViewItems { return [_items copy]; }
 - (NSInteger)numberOfTabViewItems { return (NSInteger)_items.count; }
 - (NSTabViewItem *)selectedTabViewItem { return _selected; }
-- (NSRect)contentRect { return self.bounds; }
+- (CGFloat)hk_tabBarHeight { return (_tabViewType == 5 /* NSNoTabsNoBorder */ || _tabViewType == 4 || !_items.count) ? 0.0 : 28.0; }
+- (NSRect)contentRect {
+    NSRect b = self.bounds;
+    CGFloat bar = [self hk_tabBarHeight];
+    return NSMakeRect(0, 0, b.size.width, MAX(0, b.size.height - bar));
+}
+- (void)layout {
+    if (_selected.view) _selected.view.frame = self.contentRect;
+}
 - (void)addTabViewItem:(NSTabViewItem *)item {
     if (!item) return;
     [_items addObject:item];
     if (!_selected) [self selectTabViewItem:item];
+    [self setNeedsDisplay:YES];
 }
 - (void)insertTabViewItem:(NSTabViewItem *)item atIndex:(NSInteger)index {
     if (!item) return;
     NSUInteger idx = (index < 0) ? 0 : MIN((NSUInteger)index, _items.count);
     [_items insertObject:item atIndex:idx];
     if (!_selected) [self selectTabViewItem:item];
+    [self setNeedsDisplay:YES];
 }
 - (void)removeTabViewItem:(NSTabViewItem *)item {
     if (_selected == item) { [_selected.view removeFromSuperview]; _selected = nil; }
     [_items removeObject:item];
     if (!_selected && _items.count) [self selectTabViewItem:_items.firstObject];
+    [self setNeedsDisplay:YES];
 }
 - (void)selectTabViewItem:(NSTabViewItem *)item {
     if (_selected == item) return;
+    if ([_delegate respondsToSelector:@selector(tabView:willSelectTabViewItem:)])
+        ((void (*)(id, SEL, id, id))objc_msgSend)(_delegate, @selector(tabView:willSelectTabViewItem:), self, item);
     [_selected.view removeFromSuperview];
     _selected = item;
     if (item.view) {
-        item.view.frame = self.bounds;
+        item.view.frame = self.contentRect;
         [self addSubview:item.view];
     }
+    if ([_delegate respondsToSelector:@selector(tabView:didSelectTabViewItem:)])
+        ((void (*)(id, SEL, id, id))objc_msgSend)(_delegate, @selector(tabView:didSelectTabViewItem:), self, item);
     [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    CGFloat bar = [self hk_tabBarHeight];
+    if (bar <= 0 || !_items.count) return;
+    CGContextRef c = [NSGraphicsContext currentContext].CGContext;
+    if (!c) return;
+    NSRect b = self.bounds;
+    NSRect barRect = NSMakeRect(0, b.size.height - bar, b.size.width, bar);
+    CGContextSetRGBFillColor(c, 0.16, 0.16, 0.18, 1);
+    CGContextFillRect(c, barRect);
+    CGFloat tw = b.size.width / (CGFloat)_items.count;
+    for (NSUInteger i = 0; i < _items.count; i++) {
+        NSTabViewItem *it = _items[i];
+        NSRect r = NSMakeRect(tw * i, barRect.origin.y, tw, bar);
+        if (it == _selected) {
+            CGContextSetRGBFillColor(c, 0.04, 0.52, 1.0, 0.85);
+            CGContextFillRect(c, NSInsetRect(r, 2, 2));
+        }
+        hk_views_draw_text(it.label ?: @"", [NSFont systemFontOfSize:12], [NSColor whiteColor], r, YES, NO);
+    }
+}
+- (void)mouseDown:(NSEvent *)event {
+    CGFloat bar = [self hk_tabBarHeight];
+    if (bar <= 0 || !_items.count) return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (p.y >= self.bounds.size.height - bar) {
+        CGFloat tw = MAX(1.0, self.bounds.size.width / (CGFloat)_items.count);
+        NSInteger idx = (NSInteger)(p.x / tw);
+        if (idx >= 0 && (NSUInteger)idx < _items.count) [self selectTabViewItemAtIndex:idx];
+    }
 }
 - (void)selectTabViewItemAtIndex:(NSInteger)index {
     if (index >= 0 && (NSUInteger)index < _items.count) [self selectTabViewItem:_items[(NSUInteger)index]];
@@ -360,6 +453,51 @@
 - (void)removeArrangedSubview:(NSView *)view { [_arranged removeObject:view]; }
 - (void)addView:(NSView *)view inGravity:(NSInteger)gravity { [self addArrangedSubview:view]; }
 - (void)removeView:(NSView *)view { [_arranged removeObject:view]; [view removeFromSuperview]; }
+- (void)layout {
+    NSMutableArray<NSView *> *vis = [NSMutableArray array];
+    for (NSView *v in _arranged) if (!v.isHidden) [vis addObject:v];
+    if (!vis.count) return;
+    NSRect b = self.bounds;
+    CGFloat innerW = MAX(0, b.size.width - _edgeInsets.left - _edgeInsets.right);
+    CGFloat innerH = MAX(0, b.size.height - _edgeInsets.top - _edgeInsets.bottom);
+    BOOL vertical = (_orientation == 1); /* NSUserInterfaceLayoutOrientationVertical */
+    CGFloat totalGap = _spacing * (CGFloat)(vis.count > 1 ? vis.count - 1 : 0);
+    if (vertical) {
+        CGFloat y = b.size.height - _edgeInsets.top;
+        CGFloat defH = MAX(0, (innerH - totalGap) / (CGFloat)vis.count);
+        for (NSView *v in vis) {
+            CGFloat h = v.frame.size.height > 0 ? v.frame.size.height : defH;
+            y -= h;
+            v.frame = NSMakeRect(_edgeInsets.left, y, innerW, h);
+            y -= _spacing;
+        }
+    } else {
+        CGFloat x = _edgeInsets.left;
+        CGFloat defW = MAX(0, (innerW - totalGap) / (CGFloat)vis.count);
+        for (NSView *v in vis) {
+            CGFloat w = v.frame.size.width > 0 ? v.frame.size.width : defW;
+            v.frame = NSMakeRect(x, _edgeInsets.bottom, w, innerH);
+            x += w + _spacing;
+        }
+    }
+}
+- (NSSize)intrinsicContentSize {
+    CGFloat w = _edgeInsets.left + _edgeInsets.right, h = _edgeInsets.top + _edgeInsets.bottom;
+    NSUInteger count = 0;
+    BOOL vertical = (_orientation == 1);
+    for (NSView *v in _arranged) {
+        if (v.isHidden) continue;
+        NSSize sz = v.frame.size;
+        if (vertical) { w = MAX(w, sz.width + _edgeInsets.left + _edgeInsets.right); h += sz.height; }
+        else { w += sz.width; h = MAX(h, sz.height + _edgeInsets.top + _edgeInsets.bottom); }
+        count++;
+    }
+    if (count > 1) {
+        CGFloat gap = _spacing * (CGFloat)(count - 1);
+        if (vertical) h += gap; else w += gap;
+    }
+    return NSMakeSize(w > 0 ? w : -1, h > 0 ? h : -1);
+}
 @end
 
 @interface NSGridView : NSView
@@ -378,6 +516,8 @@
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _rows = [NSMutableArray new];
+    _rowSpacing = 6.0;
+    _columnSpacing = 6.0;
     return self;
 }
 + (instancetype)gridViewWithViews:(NSArray<NSArray<NSView *> *> *)rows {
@@ -390,7 +530,24 @@
 - (id)addRowWithViews:(NSArray<NSView *> *)views {
     [_rows addObject:[views copy] ?: @[]];
     for (NSView *v in views) [self addSubview:v];
+    self.needsLayout = YES;
     return views;
+}
+- (void)layout {
+    NSUInteger nr = _rows.count;
+    NSUInteger nc = _rows.firstObject.count;
+    if (!nr || !nc) return;
+    NSRect b = self.bounds;
+    CGFloat cellW = MAX(0, (b.size.width - _columnSpacing * (CGFloat)(nc > 1 ? nc - 1 : 0)) / (CGFloat)nc);
+    CGFloat cellH = MAX(0, (b.size.height - _rowSpacing * (CGFloat)(nr > 1 ? nr - 1 : 0)) / (CGFloat)nr);
+    for (NSUInteger r = 0; r < nr; r++) {
+        NSArray<NSView *> *row = _rows[r];
+        CGFloat y = b.size.height - (CGFloat)(r + 1) * cellH - (CGFloat)r * _rowSpacing;
+        for (NSUInteger c = 0; c < row.count; c++) {
+            CGFloat x = (CGFloat)c * (cellW + _columnSpacing);
+            row[c].frame = NSMakeRect(x, y, cellW, cellH);
+        }
+    }
 }
 @end
 
@@ -495,6 +652,7 @@
     NSMutableIndexSet *_selectedRows;
 }
 + (void)load { hk_add_fallback(self); }
+- (BOOL)isFlipped { return YES; }
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _columns = [NSMutableArray new];
@@ -531,12 +689,86 @@
     if (!extend) [_selectedRows removeAllIndexes];
     if (indexes) [_selectedRows addIndexes:indexes];
     [self setNeedsDisplay:YES];
+    NSNotification *note = [NSNotification notificationWithName:@"NSTableViewSelectionDidChangeNotification" object:self];
+    [[NSNotificationCenter defaultCenter] postNotification:note];
+    if ([_delegate respondsToSelector:@selector(tableViewSelectionDidChange:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(_delegate, @selector(tableViewSelectionDidChange:), note);
 }
 - (void)deselectAll:(id)sender { [_selectedRows removeAllIndexes]; [self setNeedsDisplay:YES]; }
 - (void)deselectRow:(NSInteger)row { if (row >= 0) [_selectedRows removeIndex:(NSUInteger)row]; }
-- (NSView *)makeViewWithIdentifier:(NSString *)identifier owner:(id)owner { return nil; }
-- (NSRect)rectOfRow:(NSInteger)row { return NSMakeRect(0, row * _rowHeight, self.bounds.size.width, _rowHeight); }
+- (NSView *)makeViewWithIdentifier:(NSString *)identifier owner:(id)owner {
+    NSTableCellView *cell = [[NSTableCellView alloc] initWithFrame:NSMakeRect(0, 0, self.bounds.size.width, _rowHeight)];
+    NSTextField *tf = [[NSTextField alloc] initWithFrame:cell.bounds];
+    cell.textField = tf;
+    [cell addSubview:tf];
+    return cell;
+}
+- (NSRect)rectOfRow:(NSInteger)row {
+    CGFloat h = _rowHeight + _intercellSpacing.height;
+    CGFloat y = self.isFlipped ? (row * h) : (self.bounds.size.height - (row + 1) * h);
+    return NSMakeRect(0, y, self.bounds.size.width, _rowHeight);
+}
 - (void)scrollRowToVisible:(NSInteger)row {}
+- (void)drawRect:(NSRect)dirtyRect {
+    CGContextRef c = [NSGraphicsContext currentContext].CGContext;
+    if (!c) return;
+    NSRect b = self.bounds;
+    if (_backgroundColor) {
+        CGContextSetFillColorWithColor(c, _backgroundColor.CGColor);
+        CGContextFillRect(c, b);
+    } else {
+        CGContextSetRGBFillColor(c, 0.13, 0.13, 0.15, 1);
+        CGContextFillRect(c, b);
+    }
+    NSInteger rows = self.numberOfRows;
+    CGFloat step = MAX(14.0, _rowHeight + _intercellSpacing.height);
+    for (NSInteger r = 0; r < rows; r++) {
+        NSRect rr = [self rectOfRow:r];
+        if (NSMaxY(rr) < 0 || NSMinY(rr) > b.size.height) continue;
+        if ([_selectedRows containsIndex:(NSUInteger)r]) {
+            CGContextSetRGBFillColor(c, 0.04, 0.52, 1.0, 0.85);
+            CGContextFillRect(c, rr);
+        } else if (_usesAlternatingRowBackgroundColors && (r & 1)) {
+            CGContextSetRGBFillColor(c, 1, 1, 1, 0.04);
+            CGContextFillRect(c, rr);
+        }
+        CGFloat x = 6;
+        NSUInteger colCount = _columns.count ? _columns.count : 1;
+        for (NSUInteger ci = 0; ci < colCount; ci++) {
+            NSTableColumn *col = ci < _columns.count ? _columns[ci] : nil;
+            CGFloat cw = col ? MAX(40.0, col.width) : (b.size.width - 12);
+            NSString *txt = nil;
+            if ([_dataSource respondsToSelector:@selector(tableView:objectValueForTableColumn:row:)]) {
+                id val = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
+                    _dataSource, @selector(tableView:objectValueForTableColumn:row:), self, col, r);
+                if (val) txt = [val description];
+            } else if ([_delegate respondsToSelector:@selector(tableView:viewForTableColumn:row:)]) {
+                NSView *cv = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
+                    _delegate, @selector(tableView:viewForTableColumn:row:), self, col, r);
+                if ([cv isKindOfClass:[NSTableCellView class]]) txt = ((NSTableCellView *)cv).textField.stringValue;
+                else if ([cv respondsToSelector:@selector(stringValue)]) txt = [(id)cv stringValue];
+            }
+            if (txt.length) {
+                hk_views_draw_text(txt, [NSFont systemFontOfSize:13], [NSColor whiteColor],
+                                   NSMakeRect(x, rr.origin.y, cw - 6, step), NO, NO);
+            }
+            x += cw + _intercellSpacing.width;
+        }
+    }
+}
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat step = MAX(14.0, _rowHeight + _intercellSpacing.height);
+    NSInteger row = self.isFlipped ? (NSInteger)(p.y / step) : (NSInteger)((self.bounds.size.height - p.y) / step);
+    NSInteger rows = self.numberOfRows;
+    if (row >= 0 && row < rows) {
+        _clickedRow = row;
+        _clickedColumn = 0;
+        [self selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
+        if (event.clickCount >= 2 && _doubleAction) [self sendAction:_doubleAction to:self.target];
+        else if (self.action) [self sendAction:self.action to:self.target];
+    }
+}
 @end
 
 @interface NSOutlineView : NSTableView
@@ -685,12 +917,59 @@
 
 @implementation NSTextView
 + (void)load { hk_add_fallback(self); }
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return self.isEditable || self.isSelectable; }
 - (void)insertText:(id)string {
     NSString *s = [string isKindOfClass:[NSAttributedString class]] ? ((NSAttributedString *)string).string : [string description];
-    if (s) self.string = [self.string stringByAppendingString:s];
+    if (s) {
+        self.string = [(self.string ?: @"") stringByAppendingString:s];
+        NSNotification *n = [NSNotification notificationWithName:@"NSTextDidChangeNotification" object:self];
+        [[NSNotificationCenter defaultCenter] postNotification:n];
+        if ([self.delegate respondsToSelector:@selector(textDidChange:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(self.delegate, @selector(textDidChange:), n);
+    }
     [self setNeedsDisplay:YES];
 }
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange { [self insertText:string]; }
+- (void)mouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    [self setNeedsDisplay:YES];
+}
+- (void)keyDown:(NSEvent *)event {
+    if (!self.isEditable) return;
+    NSString *chars = event.characters;
+    if (event.keyCode == 51 || (chars.length && [chars characterAtIndex:0] == 0x7f)) {
+        NSString *cur = self.string ?: @"";
+        if (cur.length) {
+            self.string = [cur substringToIndex:cur.length - 1];
+            NSNotification *n = [NSNotification notificationWithName:@"NSTextDidChangeNotification" object:self];
+            [[NSNotificationCenter defaultCenter] postNotification:n];
+            if ([self.delegate respondsToSelector:@selector(textDidChange:)])
+                ((void (*)(id, SEL, id))objc_msgSend)(self.delegate, @selector(textDidChange:), n);
+            [self setNeedsDisplay:YES];
+        }
+        return;
+    }
+    if (event.keyCode == 36 || (chars.length && [chars characterAtIndex:0] == '\r')) {
+        [self insertText:@"\n"];
+        return;
+    }
+    if (chars.length) [self insertText:chars];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    CGContextRef c = [NSGraphicsContext currentContext].CGContext;
+    if (!c) return;
+    NSRect b = self.bounds;
+    if (self.drawsBackground) {
+        if (self.backgroundColor) CGContextSetFillColorWithColor(c, self.backgroundColor.CGColor);
+        else CGContextSetRGBFillColor(c, 0.14, 0.14, 0.16, 1);
+        CGContextFillRect(c, b);
+    }
+    CGFloat ix = MAX(4.0, _textContainerInset.width), iy = MAX(4.0, _textContainerInset.height);
+    NSRect tr = NSInsetRect(b, ix, iy);
+    hk_views_draw_text(self.string ?: @"", self.font ?: [NSFont systemFontOfSize:13],
+                       self.textColor ?: [NSColor whiteColor], tr, NO, YES);
+}
 @end
 
 /* ================================================================ controls & panels */
@@ -726,6 +1005,7 @@
 @implementation NSSlider
 + (void)load { hk_add_fallback(self); }
 + (Class)cellClass { return [NSSliderCell class]; }
+- (NSSize)intrinsicContentSize { return _vertical ? NSMakeSize(22, 120) : NSMakeSize(120, 22); }
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _minValue = 0.0;
@@ -766,6 +1046,7 @@
 
 @implementation NSStepper
 + (void)load { hk_add_fallback(self); }
+- (NSSize)intrinsicContentSize { return NSMakeSize(22, 26); }
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _minValue = 0.0;
@@ -774,6 +1055,28 @@
     _valueWraps = YES;
     _autorepeat = YES;
     return self;
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    CGContextRef c = [NSGraphicsContext currentContext].CGContext;
+    if (!c) return;
+    NSRect b = self.bounds;
+    CGContextSetRGBFillColor(c, 0.24, 0.24, 0.27, 1);
+    CGContextFillRect(c, b);
+    CGContextSetRGBFillColor(c, 1, 1, 1, 0.18);
+    CGContextFillRect(c, NSMakeRect(2, b.size.height * 0.5 - 0.5, MAX(0, b.size.width - 4), 1));
+    hk_views_draw_text(@"+", [NSFont systemFontOfSize:11], [NSColor whiteColor],
+                       NSMakeRect(0, b.size.height * 0.5, b.size.width, b.size.height * 0.5), YES, NO);
+    hk_views_draw_text(@"-", [NSFont systemFontOfSize:11], [NSColor whiteColor],
+                       NSMakeRect(0, 0, b.size.width, b.size.height * 0.5), YES, NO);
+}
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    double v = self.doubleValue + (p.y >= self.bounds.size.height * 0.5 ? _increment : -_increment);
+    if (v > _maxValue) v = _valueWraps ? _minValue : _maxValue;
+    if (v < _minValue) v = _valueWraps ? _maxValue : _minValue;
+    self.doubleValue = v;
+    [self setNeedsDisplay:YES];
+    [self sendAction:self.action to:self.target];
 }
 @end
 
@@ -795,6 +1098,7 @@
     BOOL _animating;
 }
 + (void)load { hk_add_fallback(self); }
+- (NSSize)intrinsicContentSize { return (_style == 1) ? NSMakeSize(24, 24) : NSMakeSize(140, 8); }
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _minValue = 0.0;
@@ -845,6 +1149,7 @@
     NSMutableArray<NSNumber *> *_selected;
 }
 + (void)load { hk_add_fallback(self); }
+- (NSSize)intrinsicContentSize { return NSMakeSize(MAX(60.0, (CGFloat)MAX(1, _segmentCount) * 64.0), 26.0); }
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _labels = [NSMutableArray new];
@@ -884,6 +1189,28 @@
     [self setNeedsDisplay:YES];
 }
 - (BOOL)isSelectedForSegment:(NSInteger)s { return (s >= 0 && s < _segmentCount) ? _selected[(NSUInteger)s].boolValue : NO; }
+- (void)drawRect:(NSRect)dirtyRect {
+    if (_segmentCount <= 0) return;
+    CGContextRef c = [NSGraphicsContext currentContext].CGContext;
+    if (!c) return;
+    NSRect b = self.bounds;
+    CGContextSetRGBFillColor(c, 0.22, 0.22, 0.25, 1);
+    CGContextFillRect(c, b);
+    CGFloat sw = b.size.width / (CGFloat)_segmentCount;
+    for (NSInteger i = 0; i < _segmentCount; i++) {
+        NSRect r = NSMakeRect(sw * i, 0, sw, b.size.height);
+        BOOL sel = (i == _selectedSegment) || _selected[(NSUInteger)i].boolValue;
+        if (sel) {
+            CGContextSetRGBFillColor(c, 0.04, 0.52, 1.0, 0.9);
+            CGContextFillRect(c, NSInsetRect(r, 1, 1));
+        } else if (i > 0) {
+            CGContextSetRGBFillColor(c, 1, 1, 1, 0.16);
+            CGContextFillRect(c, NSMakeRect(r.origin.x, 3, 1, MAX(0, b.size.height - 6)));
+        }
+        NSString *lbl = _labels[(NSUInteger)i];
+        if (lbl.length) hk_views_draw_text(lbl, [NSFont systemFontOfSize:12], [NSColor whiteColor], r, YES, NO);
+    }
+}
 - (void)mouseDown:(NSEvent *)event {
     if (_segmentCount <= 0) return;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
@@ -965,6 +1292,7 @@
     BOOL _active;
 }
 + (void)load { hk_add_fallback(self); }
+- (NSSize)intrinsicContentSize { return NSMakeSize(44, 24); }
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _color = [NSColor whiteColor];
@@ -1076,10 +1404,23 @@ static NSFontPanel *g_font_panel;
 @end
 @implementation NSDatePicker
 + (void)load { hk_add_fallback(self); }
+- (NSSize)intrinsicContentSize { return NSMakeSize(140, 24); }
 - (instancetype)initWithFrame:(NSRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     _dateValue = [NSDate date];
     return self;
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    CGContextRef c = [NSGraphicsContext currentContext].CGContext;
+    if (!c) return;
+    NSRect b = self.bounds;
+    CGContextSetRGBFillColor(c, 0.2, 0.2, 0.23, 1);
+    CGContextFillRect(c, b);
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateStyle = NSDateFormatterMediumStyle;
+    df.timeStyle = NSDateFormatterShortStyle;
+    NSString *s = _dateValue ? [df stringFromDate:_dateValue] : @"";
+    hk_views_draw_text(s, [NSFont systemFontOfSize:12], [NSColor whiteColor], NSInsetRect(b, 6, 2), NO, NO);
 }
 @end
 
@@ -1092,6 +1433,20 @@ static NSFontPanel *g_font_panel;
 @end
 @implementation NSLevelIndicator
 + (void)load { hk_add_fallback(self); }
+- (NSSize)intrinsicContentSize { return NSMakeSize(100, 16); }
+- (void)drawRect:(NSRect)dirtyRect {
+    CGContextRef c = [NSGraphicsContext currentContext].CGContext;
+    if (!c) return;
+    NSRect b = self.bounds;
+    CGContextSetRGBFillColor(c, 0.22, 0.22, 0.25, 1);
+    CGContextFillRect(c, b);
+    double span = _maxValue > _minValue ? (_maxValue - _minValue) : 10.0;
+    CGFloat t = MAX(0, MIN(1, (CGFloat)((self.doubleValue - _minValue) / span)));
+    if (_criticalValue > 0 && self.doubleValue >= _criticalValue) CGContextSetRGBFillColor(c, 0.95, 0.25, 0.25, 1);
+    else if (_warningValue > 0 && self.doubleValue >= _warningValue) CGContextSetRGBFillColor(c, 0.98, 0.72, 0.15, 1);
+    else CGContextSetRGBFillColor(c, 0.2, 0.8, 0.35, 1);
+    CGContextFillRect(c, NSMakeRect(0, 0, b.size.width * t, b.size.height));
+}
 @end
 
 /* ================================================================ documents */

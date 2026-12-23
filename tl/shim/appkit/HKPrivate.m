@@ -19,16 +19,13 @@
 - (void)plugMenu:(id)menu intoMenu:(id)parent {}
 @end
 
-/* AppKit's nib loading (NSBundle's NSNibLoading category): apps load their menu bar from a nib. No nibs are read
-   yet: loading succeeds with nothing in it, so the app goes on without that menu. */
+/* AppKit's nib loading (NSBundle's NSNibLoading category): delegates to HKNib.m. */
 @implementation NSBundle (HKNibLoading)
 - (BOOL)loadNibNamed:(NSString *)name owner:(id)owner topLevelObjects:(NSArray **)objects {
-    hk_log("nib %s not loaded (nibs are not read yet)", name.UTF8String);
-    if (objects) *objects = @[];
-    return YES;
+    return hk_load_nib_named(self, name, owner, objects);
 }
 + (BOOL)loadNibNamed:(NSString *)name owner:(id)owner {
-    return [hk_app_bundle() loadNibNamed:name owner:owner topLevelObjects:NULL];
+    return hk_load_nib_named(hk_app_bundle(), name, owner, NULL);
 }
 @end
 

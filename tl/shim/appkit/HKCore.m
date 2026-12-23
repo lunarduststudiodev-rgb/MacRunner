@@ -276,7 +276,7 @@ static NSHashTable *hk_hosted_uiview_table(void) {
 extern void hk_install_webkit_compat(void);
 #endif
 
-static void hk_register_hosted_uiview(id view) {
+void hk_register_hosted_uiview(id view) {
     if (!view) return;
 #if TARGET_OS_IPHONE
     hk_install_webkit_compat();
@@ -338,8 +338,10 @@ NSArray *hk_hosted_uiviews(void) {
     BOOL isNSView = [view isKindOfClass:[NSView class]];
     if (isNSView) {
         if (view->_superview && view->_superview != self) [view removeFromSuperview];
+        [view viewWillMoveToSuperview:self];
+    } else if ([view respondsToSelector:@selector(viewWillMoveToSuperview:)]) {
+        [view viewWillMoveToSuperview:self];
     }
-    [view viewWillMoveToSuperview:self];
     [_subviews removeObjectIdenticalTo:view];
     NSUInteger at = other ? [_subviews indexOfObjectIdenticalTo:other] : NSNotFound;
     if (at == NSNotFound) at = place == NSWindowBelow ? 0 : _subviews.count;
@@ -357,13 +359,14 @@ NSArray *hk_hosted_uiviews(void) {
         [view hk_syncLayerFlip];
         [view hk_setWindow:_window];
     } else {
-        /* Real UIKit view (e.g. WKWebView / Tauri WryWebView): never corrupt its ivars or
+        /* Real UIKit view (e.g. WKWebView / Tauri WryWebView / SwiftUI _UIHostingView): never corrupt its ivars or
          * detach its CALayer from its UIView; register it so MacScreen mounts it live. */
         hk_register_hosted_uiview(view);
         if ([_window respondsToSelector:@selector(hk_changed)]) [(id)_window performSelector:@selector(hk_changed)];
     }
+    _needsLayout = YES;
     [self didAddSubview:view];
-    [view viewDidMoveToSuperview];
+    if (isNSView || [view respondsToSelector:@selector(viewDidMoveToSuperview)]) [view viewDidMoveToSuperview];
 }
 
 - (void)removeFromSuperview {
@@ -592,6 +595,9 @@ static NSRect rect_of(NSPoint a, NSPoint b) {
 - (void)layoutSubtreeIfNeeded {
     if (_needsLayout) {
         _needsLayout = NO;
+        [self updateConstraints];
+        if ([self respondsToSelector:NSSelectorFromString(@"hk_solveConstraints")])
+            ((void (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"hk_solveConstraints"));
         [self layout];
     }
     for (NSView *v in [_subviews copy]) [v layoutSubtreeIfNeeded];
@@ -858,6 +864,7 @@ static BOOL g_allows_auto_tabbing = NO;
         [view hk_syncLayerFlip];
         view.nextResponder = self;
         [view hk_setWindow:self];
+        [view layoutSubtreeIfNeeded];
     }
     [self hk_changed];
 }
@@ -915,6 +922,7 @@ static BOOL g_allows_auto_tabbing = NO;
     if (resized) {
         [_frameView setFrameSize:frame.size];
         [_contentView setFrameSize:frame.size];
+        if ([_contentView isKindOfClass:[NSView class]]) [_contentView layoutSubtreeIfNeeded];
     }
     if (moved) [self hk_post:@"NSWindowDidMoveNotification"];
     if (resized) [self hk_post:@"NSWindowDidResizeNotification"];
@@ -970,6 +978,7 @@ static void restack(void) {
             [self setFrame:sf display:YES];
         }
     }
+    if ([_contentView isKindOfClass:[NSView class]]) [_contentView layoutSubtreeIfNeeded];
     [g_windows removeObjectIdenticalTo:self];
     [g_windows addObject:self];
     restack();
@@ -1206,9 +1215,30 @@ static BOOL is_mouse(NSEventType t) {
 - (NSPoint)mouseLocationOutsideOfEventStream { return [self convertPointFromScreen:g_mouse]; }
 
 - (void)invalidateShadow {}
-- (void)displayIfNeeded { [_contentView displayIfNeeded]; }
-- (void)display { [_contentView display]; }
+- (void)layoutIfNeeded {
+    if ([_contentView isKindOfClass:[NSView class]]) [_contentView layoutSubtreeIfNeeded];
+}
+- (void)updateConstraintsIfNeeded {
+    if ([_contentView isKindOfClass:[NSView class]]) [_contentView updateConstraintsForSubtreeIfNeeded];
+}
+- (void)displayIfNeeded {
+    [self layoutIfNeeded];
+    [_contentView displayIfNeeded];
+}
+- (void)display {
+    [self layoutIfNeeded];
+    [_contentView display];
+}
 - (void)update {}
+- (BOOL)isDocumentEdited { return [objc_getAssociatedObject(self, @selector(isDocumentEdited)) boolValue]; }
+- (void)setDocumentEdited:(BOOL)flag { objc_setAssociatedObject(self, @selector(isDocumentEdited), @(flag), OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+- (NSString *)representedFilename { return objc_getAssociatedObject(self, @selector(representedFilename)) ?: @""; }
+- (void)setRepresentedFilename:(NSString *)filename { objc_setAssociatedObject(self, @selector(representedFilename), [filename copy], OBJC_ASSOCIATION_COPY_NONATOMIC); }
+- (NSURL *)representedURL { return objc_getAssociatedObject(self, @selector(representedURL)); }
+- (void)setRepresentedURL:(NSURL *)url {
+    objc_setAssociatedObject(self, @selector(representedURL), [url copy], OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (url.isFileURL) [self setRepresentedFilename:url.path];
+}
 - (BOOL)isOnActiveSpace { return YES; }
 - (BOOL)isZoomed { return NO; }
 - (BOOL)isMiniaturized { return NO; }
@@ -1567,6 +1597,21 @@ static void wake_perform(void *info) {}
            pump) and Core Animation's commits put in the common modes also run while a menu is tracked. */
         CFRunLoopAddCommonMode(_loop, (__bridge CFStringRef) @"NSEventTrackingRunLoopMode");
         CFRunLoopAddCommonMode(_loop, (__bridge CFStringRef) @"NSModalPanelRunLoopMode");
+        CFRunLoopObserverRef obs = CFRunLoopObserverCreateWithHandler(
+            NULL, kCFRunLoopBeforeWaiting, true, 0, ^(CFRunLoopObserverRef o, CFRunLoopActivity a) {
+                (void)o; (void)a;
+                static BOOL inLayout = NO;
+                if (inLayout) return;
+                inLayout = YES;
+                for (NSWindow *w in [g_windows copy]) {
+                    if (w.isVisible) [w layoutIfNeeded];
+                }
+                inLayout = NO;
+            });
+        if (obs) {
+            CFRunLoopAddObserver(_loop, obs, kCFRunLoopCommonModes);
+            CFRelease(obs);
+        }
     }
     return self;
 }
@@ -1612,7 +1657,14 @@ static void wake_perform(void *info) {}
         if (stop) break;
     }
 }
-- (void)updateWindows {}
+- (void)updateWindows {
+    for (NSWindow *w in [g_windows copy]) {
+        if (w.isVisible) {
+            [w layoutIfNeeded];
+            [w update];
+        }
+    }
+}
 - (void)setWindowsNeedUpdate:(BOOL)flag {}
 
 - (void)activateIgnoringOtherApps:(BOOL)flag { [self hk_activate]; }

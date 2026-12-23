@@ -31,6 +31,16 @@ static const char *const g_renamed[][2] = {
     {"_OBJC_CLASS_$_NSFont", "_OBJC_CLASS_$_HKFont"}, {"_OBJC_METACLASS_$_NSFont", "_OBJC_METACLASS_$_HKFont"},
     {"_OBJC_CLASS_$_NSFontDescriptor", "_OBJC_CLASS_$_HKFontDescriptor"},
     {"_OBJC_METACLASS_$_NSFontDescriptor", "_OBJC_METACLASS_$_HKFontDescriptor"},
+    {"_OBJC_CLASS_$_NSLayoutConstraint", "_OBJC_CLASS_$_HKLayoutConstraint"},
+    {"_OBJC_METACLASS_$_NSLayoutConstraint", "_OBJC_METACLASS_$_HKLayoutConstraint"},
+    {"_OBJC_CLASS_$_NSLayoutAnchor", "_OBJC_CLASS_$_HKLayoutAnchor"},
+    {"_OBJC_METACLASS_$_NSLayoutAnchor", "_OBJC_METACLASS_$_HKLayoutAnchor"},
+    {"_OBJC_CLASS_$_NSLayoutXAxisAnchor", "_OBJC_CLASS_$_HKLayoutXAxisAnchor"},
+    {"_OBJC_METACLASS_$_NSLayoutXAxisAnchor", "_OBJC_METACLASS_$_HKLayoutXAxisAnchor"},
+    {"_OBJC_CLASS_$_NSLayoutYAxisAnchor", "_OBJC_CLASS_$_HKLayoutYAxisAnchor"},
+    {"_OBJC_METACLASS_$_NSLayoutYAxisAnchor", "_OBJC_METACLASS_$_HKLayoutYAxisAnchor"},
+    {"_OBJC_CLASS_$_NSLayoutDimension", "_OBJC_CLASS_$_HKLayoutDimension"},
+    {"_OBJC_METACLASS_$_NSLayoutDimension", "_OBJC_METACLASS_$_HKLayoutDimension"},
 };
 
 static void *own_symbol(const char *symbol) {
@@ -101,10 +111,14 @@ static void hk_syslog_darwin(int pri, const char *fmt, ...) {
     va_end(ap);
 }
 
+void *hk_swiftui_lookup(const char *install_name, const char *symbol);
+
 void *hk_lookup(const char *install_name, const char *symbol) {
     if (!symbol || symbol[0] != '_') return NULL;
     if (!strcmp(symbol, "_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF"))
         return (void *)hk_swift_isOSVersionAtLeastOrVariant;
+    void *sui = hk_swiftui_lookup(install_name, symbol);
+    if (sui) return sui;
     if (!strcmp(symbol, "_syslog$DARWIN_EXTSN")) return (void *)hk_syslog_darwin;
     /* Guest SecItem* calls use MacRunner's plist-backed Keychain to avoid -34018 on sideloaded builds
        without shadowing the host app's real Security.framework symbols. */
