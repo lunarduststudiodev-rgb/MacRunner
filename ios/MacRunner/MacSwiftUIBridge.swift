@@ -78,7 +78,7 @@ public extension SwiftUI.App {
 
 /// ABI-identical replacement for `SwiftUI.Color.init(nsColor:)` (`_$s7SwiftUI5ColorV7nsColorACSo7NSColorC_tcfC`).
 @_silgen_name("hk_swiftui_color_from_nscolor")
-public func _hk_colorFromNSColor(_ nsColor: AnyObject) -> SwiftUI.Color {
+public func _hk_colorFromNSColor(_ nsColor: __owned AnyObject) -> SwiftUI.Color {
     if let cg = hk_object_cgcolor(nsColor) {
         return SwiftUI.Color(cgColor: cg)
     }
@@ -87,7 +87,7 @@ public func _hk_colorFromNSColor(_ nsColor: AnyObject) -> SwiftUI.Color {
 
 /// ABI-identical replacement for `SwiftUI.Image.init(nsImage:)` (`_$s7SwiftUI5ImageV7nsImageACSo7NSImageC_tcfC`).
 @_silgen_name("hk_swiftui_image_from_nsimage")
-public func _hk_imageFromNSImage(_ nsImage: AnyObject) -> SwiftUI.Image {
+public func _hk_imageFromNSImage(_ nsImage: __owned AnyObject) -> SwiftUI.Image {
     if let cg = hk_object_cgimage(nsImage) {
         return SwiftUI.Image(decorative: cg, scale: 1.0)
     }
