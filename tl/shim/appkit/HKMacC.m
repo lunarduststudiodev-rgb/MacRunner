@@ -1167,7 +1167,7 @@ static id hk_ms_newFunc(id self, SEL c, NSString *name) {
 }
 static id hk_ms_newFuncConst(id self, SEL c, NSString *name, MTLFunctionConstantValues *vals, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_newFuncConst(id self, SEL c, NSString *name, MTLFunctionConstantValues *vals, NSError **err) {
-    NSError *localErr = nil;
+    NSError * __autoreleasing localErr = nil;
     id f = g_hk_oFuncConst ? g_hk_oFuncConst(self, c, name, vals, err ? err : &localErr) : nil;
     NSError *e = (err && *err) ? *err : localErr;
     if (!f) fprintf(stderr, "[HKMetal] library function(const) NOT FOUND: %s%s%s\n", name.UTF8String ?: "?",
@@ -1357,7 +1357,7 @@ static void hk_ms_check_pipe(MTLRenderPipelineDescriptor *d, const char *what) {
 static id hk_ms_newPipeErr(id self, SEL c, MTLRenderPipelineDescriptor *d, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_newPipeErr(id self, SEL c, MTLRenderPipelineDescriptor *d, NSError **err) {
     hk_ms_check_pipe(d, "newRenderPipelineStateWithDescriptor:error:");
-    NSError *localErr = nil;
+    NSError * __autoreleasing localErr = nil;
     id p = g_hk_oPipeErr ? g_hk_oPipeErr(self, c, d, err ? err : &localErr) : nil;
     NSError *e = (err && *err) ? *err : localErr;
     if (!p)
@@ -1374,7 +1374,7 @@ static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUI
         fprintf(stderr, "[HKMetal] PSO begin label=%s vertex=%s fragment=%s\n",
                 d.label.UTF8String ?: "", d.vertexFunction ? "yes" : "NIL", d.fragmentFunction ? "yes" : "NIL");
     hk_ms_check_pipe(d, "newRenderPipelineStateWithDescriptor:options:reflection:error:");
-    NSError *localErr = nil;
+    NSError * __autoreleasing localErr = nil;
     id p = g_hk_oPipeRefl ? g_hk_oPipeRefl(self, c, d, o, refl, err ? err : &localErr) : nil;
     NSError *e = (err && *err) ? *err : localErr;
     if (n < 120 || !p)
@@ -1384,7 +1384,7 @@ static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUI
 }
 static id hk_ms_newCompFnErr(id self, SEL c, id fn, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_newCompFnErr(id self, SEL c, id fn, NSError **err) {
-    NSError *localErr = nil;
+    NSError * __autoreleasing localErr = nil;
     id p = g_hk_oCompFnErr ? g_hk_oCompFnErr(self, c, fn, err ? err : &localErr) : nil;
     NSError *e = (err && *err) ? *err : localErr;
     if (!p)
@@ -1395,7 +1395,7 @@ static id hk_ms_newCompFnErr(id self, SEL c, id fn, NSError **err) {
 }
 static id hk_ms_newCompDescRefl(id self, SEL c, MTLComputePipelineDescriptor *d, NSUInteger o, void *refl, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_newCompDescRefl(id self, SEL c, MTLComputePipelineDescriptor *d, NSUInteger o, void *refl, NSError **err) {
-    NSError *localErr = nil;
+    NSError * __autoreleasing localErr = nil;
     id p = g_hk_oCompDescRefl ? g_hk_oCompDescRefl(self, c, d, o, refl, err ? err : &localErr) : nil;
     NSError *e = (err && *err) ? *err : localErr;
     if (!p)
