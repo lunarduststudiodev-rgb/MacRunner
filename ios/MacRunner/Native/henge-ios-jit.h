@@ -70,6 +70,8 @@ typedef struct HengeDualMapping {
 HENGE_EXPORT void henge_ios_jit_install_trap_handler(void);
 /* Writes the interrupted context's pc/lr/sp and x0-x3 (one line) to fd for crash logs. */
 HENGE_EXPORT void henge_ios_jit_log_signal_context(void *ctx, int fd);
+/* Extracts interrupted pc and lr from a signal ucontext_t (async-signal-safe). */
+HENGE_EXPORT void henge_ios_jit_signal_pc_lr(void *ctx, uint64_t *out_pc, uint64_t *out_lr);
 
 /*
  * Allocate one dual-mapped region of `bytes`. Returns a mapping whose rw_addr is

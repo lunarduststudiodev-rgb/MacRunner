@@ -11,6 +11,7 @@ uint64_t henge_available_memory(void);
 uint64_t henge_tl_frame_count(void);
 int henge_vm_can_no_footprint(void);
 void tl_gap_dump_fd(int fd);
+void tl_dump_guest_frames_fd(void *const *frames, int nframes, uint64_t pc, uint64_t lr, int fd);
 
 CGColorRef hk_object_cgcolor(id obj) CF_RETURNS_NOT_RETAINED;
 CGImageRef hk_object_cgimage(id obj) CF_RETURNS_NOT_RETAINED;

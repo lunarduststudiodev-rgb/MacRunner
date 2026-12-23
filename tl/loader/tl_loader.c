@@ -12,6 +12,7 @@
 #include <mach-o/fat.h>
 #include <mach-o/fixup-chains.h>
 #include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <sys/sysctl.h>
@@ -65,6 +66,10 @@ struct TlImage {
     int nrpaths;
     const uint8_t *trie;
     uint32_t trie_size;
+    const struct nlist_64 *symtab;
+    uint32_t nsyms;
+    const char *strtab;
+    uint32_t strsize;
     const struct linkedit_data_command *chained;
     const struct dyld_info_command *dyldinfo;
     uint64_t entryoff;
@@ -486,6 +491,18 @@ static int parse(TlImage *im, char *err, size_t errlen) {
             if (!im->trie && im->dyldinfo->export_size)
                 im->trie = im->slice + im->dyldinfo->export_off, im->trie_size = im->dyldinfo->export_size;
             break;
+        case LC_SYMTAB: {
+            const struct symtab_command *st = (const void *)lc;
+            if (st->nsyms && st->strsize &&
+                (uint64_t)st->symoff + (uint64_t)st->nsyms * sizeof(struct nlist_64) <= im->slicelen &&
+                (uint64_t)st->stroff + (uint64_t)st->strsize <= im->slicelen) {
+                im->symtab = (const struct nlist_64 *)(im->slice + st->symoff);
+                im->nsyms = st->nsyms;
+                im->strtab = (const char *)(im->slice + st->stroff);
+                im->strsize = st->strsize;
+            }
+            break;
+        }
         case LC_MAIN: {
             const struct entry_point_command *e = (const void *)lc;
             im->entryoff = e->entryoff, im->has_main = 1;
@@ -3385,13 +3402,134 @@ static void *rt_dlsym(void *handle, const char *name) {
     return dlsym(handle, name);
 }
 
+static const char *tl_find_symbol_in_image(const TlImage *im, uintptr_t addr, uint64_t *out_sym_runtime_addr, size_t *out_maxlen) {
+    if (!im || !im->symtab || !im->strtab || im->nsyms == 0) return NULL;
+    uint64_t target_vm = (uint64_t)((int64_t)addr - im->slide);
+    uint64_t best_val = 0;
+    uint32_t best_strx = 0;
+    int found = 0;
+    const struct nlist_64 *syms = im->symtab;
+    uint32_t n = im->nsyms;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t t = syms[i].n_type;
+        if (t & N_STAB) continue;
+        if ((t & N_TYPE) != N_SECT) continue;
+        uint64_t v = syms[i].n_value;
+        if (v == 0 || v > target_vm) continue;
+        uint32_t strx = syms[i].n_un.n_strx;
+        if (strx == 0 || strx >= im->strsize) continue;
+        if (!found || v > best_val) {
+            best_val = v;
+            best_strx = strx;
+            found = 1;
+            if (v == target_vm) break;
+        }
+    }
+    if (!found || target_vm - best_val > 0x400000ull) return NULL;
+    if (out_sym_runtime_addr) *out_sym_runtime_addr = (uint64_t)((int64_t)best_val + im->slide);
+    if (out_maxlen) *out_maxlen = (size_t)(im->strsize - best_strx);
+    return im->strtab + best_strx;
+}
+
+static size_t tl_fmt_str(char *dst, size_t cap, size_t pos, const char *s, size_t max_len) {
+    if (!s) return pos;
+    for (size_t i = 0; i < max_len && pos < cap && s[i] != '\0'; i++) dst[pos++] = s[i];
+    return pos;
+}
+
+static size_t tl_fmt_hex(char *dst, size_t cap, size_t pos, uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    char tmp[16];
+    int n = 0;
+    do {
+        tmp[n++] = hex[v & 0xFu];
+        v >>= 4;
+    } while (v != 0 && n < 16);
+    if (pos + 2 <= cap) { dst[pos++] = '0'; dst[pos++] = 'x'; }
+    while (n > 0 && pos < cap) dst[pos++] = tmp[--n];
+    return pos;
+}
+
+static size_t tl_fmt_dec(char *dst, size_t cap, size_t pos, int v) {
+    if (v < 0) v = 0;
+    char tmp[12];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v != 0 && n < 12);
+    while (n > 0 && pos < cap) dst[pos++] = tmp[--n];
+    return pos;
+}
+
+static void tl_dump_one_guest_addr(int fd, const char *tag, int idx, uintptr_t addr) {
+    TlImage *im = tl_image_containing((const void *)addr);
+    if (!im) return;
+    char line[320];
+    size_t pos = 0, cap = sizeof(line) - 1;
+    pos = tl_fmt_str(line, cap, pos, "  [", 3);
+    if (tag) pos = tl_fmt_str(line, cap, pos, tag, 8);
+    else pos = tl_fmt_dec(line, cap, pos, idx);
+    pos = tl_fmt_str(line, cap, pos, "] ", 2);
+    pos = tl_fmt_hex(line, cap, pos, (uint64_t)addr);
+    pos = tl_fmt_str(line, cap, pos, " ", 1);
+    const char *base_name = im->path ? im->path : "?";
+    for (const char *p = base_name; *p; p++) {
+        if (*p == '/') base_name = p + 1;
+    }
+    pos = tl_fmt_str(line, cap, pos, base_name, 48);
+    pos = tl_fmt_str(line, cap, pos, "+", 1);
+    pos = tl_fmt_hex(line, cap, pos, (uint64_t)(addr - (uintptr_t)im->base));
+    uint64_t sym_addr = 0;
+    size_t sym_maxlen = 0;
+    const char *sym = tl_find_symbol_in_image(im, addr, &sym_addr, &sym_maxlen);
+    if (sym) {
+        if (sym[0] == '_' && sym_maxlen > 1) { sym++; sym_maxlen--; }
+        pos = tl_fmt_str(line, cap, pos, " (", 2);
+        pos = tl_fmt_str(line, cap, pos, sym, sym_maxlen < 160 ? sym_maxlen : 160);
+        pos = tl_fmt_str(line, cap, pos, "+", 1);
+        pos = tl_fmt_hex(line, cap, pos, (uint64_t)(addr - (uintptr_t)sym_addr));
+        pos = tl_fmt_str(line, cap, pos, ")", 1);
+    }
+    line[pos++] = '\n';
+    (void)write(fd, line, pos);
+}
+
+/* Async-signal-safe: zero malloc, zero locks, pure read-only scan over mapped LC_SYMTAB. */
+void tl_dump_guest_frames_fd(void *const *frames, int nframes, uint64_t pc, uint64_t lr, int fd) {
+    if (fd < 0) return;
+    int any = (pc && tl_image_containing((const void *)(uintptr_t)pc) != NULL) ||
+              (lr && tl_image_containing((const void *)(uintptr_t)lr) != NULL);
+    if (!any && frames && nframes > 0) {
+        int lim = nframes < 32 ? nframes : 32;
+        for (int i = 0; i < lim; i++) {
+            if (frames[i] && tl_image_containing(frames[i]) != NULL) { any = 1; break; }
+        }
+    }
+    if (!any) return;
+    static const char hdr[] = "--- guest frames ---\n";
+    (void)write(fd, hdr, sizeof(hdr) - 1);
+    if (pc) tl_dump_one_guest_addr(fd, "pc", 0, (uintptr_t)pc);
+    if (lr && lr != pc) tl_dump_one_guest_addr(fd, "lr", 0, (uintptr_t)lr);
+    if (frames && nframes > 0) {
+        int lim = nframes < 32 ? nframes : 32;
+        for (int i = 0; i < lim; i++) {
+            if (frames[i]) tl_dump_one_guest_addr(fd, NULL, i, (uintptr_t)frames[i]);
+        }
+    }
+}
+
 static int rt_dladdr(const void *addr, Dl_info *info) {
     TlImage *im = tl_image_containing(addr);
     if (!im) return dladdr(addr, info);
     info->dli_fname = im->path;
     info->dli_fbase = im->base;
-    info->dli_sname = NULL;
-    info->dli_saddr = NULL;
+    uint64_t saddr = 0;
+    size_t smax = 0;
+    const char *sname = tl_find_symbol_in_image(im, (uintptr_t)addr, &saddr, &smax);
+    if (sname && sname[0] == '_' && smax > 1) sname++;
+    info->dli_sname = sname;
+    info->dli_saddr = sname ? (void *)(uintptr_t)saddr : NULL;
     return 1;
 }
 

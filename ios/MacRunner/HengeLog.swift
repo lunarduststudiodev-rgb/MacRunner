@@ -295,6 +295,9 @@ enum HengeLog {
                 }
 
                 let nFrames = backtrace(HengeLog.crashFrames, 64)
+                var sigPC: UInt64 = 0
+                var sigLR: UInt64 = 0
+                henge_ios_jit_signal_pc_lr(ctx, &sigPC, &sigLR)
 
                 // Write to idream-native.log (pipeWriteFD) FIRST so replayPreviousNativeLog()
                 // ALWAYS preserves the crash and backtrace on the next launch.
@@ -302,6 +305,7 @@ enum HengeLog {
                     _ = write(HengeLog.pipeWriteFD, dst, pos)
                     henge_ios_jit_log_signal_context(ctx, HengeLog.pipeWriteFD)
                     tl_gap_dump_fd(HengeLog.pipeWriteFD)
+                    tl_dump_guest_frames_fd(HengeLog.crashFrames, nFrames, sigPC, sigLR, HengeLog.pipeWriteFD)
                     backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.pipeWriteFD)
                     fsync(HengeLog.pipeWriteFD)
                 }
@@ -310,6 +314,7 @@ enum HengeLog {
                     _ = write(HengeLog.rawLogFD, dst, pos)
                     henge_ios_jit_log_signal_context(ctx, HengeLog.rawLogFD)
                     tl_gap_dump_fd(HengeLog.rawLogFD)
+                    tl_dump_guest_frames_fd(HengeLog.crashFrames, nFrames, sigPC, sigLR, HengeLog.rawLogFD)
                     backtrace_symbols_fd(HengeLog.crashFrames, nFrames, HengeLog.rawLogFD)
                     fsync(HengeLog.rawLogFD)
                 }

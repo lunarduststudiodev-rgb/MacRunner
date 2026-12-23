@@ -15,6 +15,7 @@
 #include "HKMetallib.h"
 #include "../../loader/tl_loader.h"
 #if TARGET_OS_IPHONE
+#include <os/proc.h>
 #include <stdio.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
@@ -902,7 +903,27 @@ static void hk_ms_textureBarrier(id self, SEL _cmd) {
     }
 }
 
+static uint64_t hk_ms_recommendedMaxWorkingSetSize(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    size_t avail = os_proc_available_memory();
+    uint64_t phys = [NSProcessInfo processInfo].physicalMemory;
+    uint64_t fallback = phys ? (phys * 60ull / 100ull) : (4ull << 30);
+    return avail > (256ull << 20) ? (uint64_t)avail : fallback;
+}
+
+static BOOL hk_ms_isDepthOrStencil(MTLPixelFormat fmt) {
+    NSUInteger f = (NSUInteger)fmt;
+    return f == 250 || f == 252 || f == 253 || f == 255 || f == 260 || f == 261 || f == 262;
+}
+static MTLPixelFormat hk_ms_fixPixelFormat(MTLPixelFormat fmt) {
+    NSUInteger f = (NSUInteger)fmt;
+    if (f == 255) return MTLPixelFormatDepth32Float_Stencil8;
+    if (f == 262) return MTLPixelFormatX32_Stencil8;
+    return fmt;
+}
+
 static IMP g_hk_oBufLen, g_hk_oBufBytes, g_hk_oNoCopy, g_hk_oTex, g_hk_oHeap, g_hk_oHeapBuf, g_hk_oHeapTex;
+static IMP g_hk_oBufTex, g_hk_oTexView1, g_hk_oTexView4, g_hk_oTexView5, g_hk_oSampler;
 static _Atomic int g_hk_managedSeen;
 static NSUInteger hk_ms_fixOpts(NSUInteger o, const char *what) {
     if ((o & MTLResourceStorageModeMask) == ((NSUInteger)1 << MTLResourceStorageModeShift)) {
@@ -913,26 +934,60 @@ static NSUInteger hk_ms_fixOpts(NSUInteger o, const char *what) {
     return o;
 }
 static void hk_ms_fixDesc(id d, const char *what) {
-    if ([d respondsToSelector:@selector(storageMode)] &&
-        [(MTLTextureDescriptor *)d storageMode] == (MTLStorageMode)1) {
+    if ([d isKindOfClass:[MTLTextureDescriptor class]]) {
+        MTLTextureDescriptor *td = (MTLTextureDescriptor *)d;
+        MTLPixelFormat fixedFmt = hk_ms_fixPixelFormat(td.pixelFormat);
+        if (fixedFmt != td.pixelFormat) td.pixelFormat = fixedFmt;
+        if (td.storageMode == (MTLStorageMode)1) {
+            BOOL needPrivate = hk_ms_isDepthOrStencil(td.pixelFormat) || td.sampleCount > 1 ||
+                               td.textureType == MTLTextureType2DMultisample ||
+                               td.textureType == MTLTextureType2DMultisampleArray;
+            MTLStorageMode target = needPrivate ? MTLStorageModePrivate : MTLStorageModeShared;
+            if (atomic_fetch_add(&g_hk_managedSeen, 1) < 5)
+                fprintf(stderr, "[HKMetal] %s asked for Managed storage -> %s\n", what,
+                        needPrivate ? "Private" : "Shared");
+            td.storageMode = target;
+        }
+    } else if ([d respondsToSelector:@selector(storageMode)] &&
+               [(MTLHeapDescriptor *)d storageMode] == (MTLStorageMode)1) {
         if (atomic_fetch_add(&g_hk_managedSeen, 1) < 5)
             fprintf(stderr, "[HKMetal] %s asked for Managed storage -> Shared\n", what);
-        [(MTLTextureDescriptor *)d setStorageMode:MTLStorageModeShared];
+        [(MTLHeapDescriptor *)d setStorageMode:MTLStorageModeShared];
     }
+}
+static void hk_ms_logTexFail(const char *what, MTLTextureDescriptor *d) {
+    if (!d) {
+        fprintf(stderr, "[HKMetal] %s FAILED (nil descriptor)\n", what);
+        return;
+    }
+    fprintf(stderr, "[HKMetal] %s FAILED: type=%lu fmt=%lu size=%lux%lux%lu arr=%lu mips=%lu samples=%lu usage=%#lx storage=%lu\n",
+            what, (unsigned long)d.textureType, (unsigned long)d.pixelFormat,
+            (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.depth,
+            (unsigned long)d.arrayLength, (unsigned long)d.mipmapLevelCount,
+            (unsigned long)d.sampleCount, (unsigned long)d.usage, (unsigned long)d.storageMode);
 }
 
 typedef id (*HKNewBufLenFn)(id, SEL, NSUInteger, NSUInteger) NS_RETURNS_RETAINED;
 typedef id (*HKNewBufBytesFn)(id, SEL, const void *, NSUInteger, NSUInteger) NS_RETURNS_RETAINED;
 typedef id (*HKNewNoCopyFn)(id, SEL, void *, NSUInteger, NSUInteger, id) NS_RETURNS_RETAINED;
 typedef id (*HKNewDescFn)(id, SEL, id) NS_RETURNS_RETAINED;
+typedef id (*HKNewBufTexFn)(id, SEL, MTLTextureDescriptor *, NSUInteger, NSUInteger) NS_RETURNS_RETAINED;
+typedef id (*HKNewTexView1Fn)(id, SEL, MTLPixelFormat) NS_RETURNS_RETAINED;
+typedef id (*HKNewTexView4Fn)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange) NS_RETURNS_RETAINED;
+typedef id (*HKNewTexView5Fn)(id, SEL, MTLPixelFormat, MTLTextureType, NSRange, NSRange, MTLTextureSwizzleChannels) NS_RETURNS_RETAINED;
 
 static id hk_ms_bufLen(id self, SEL c, NSUInteger len, NSUInteger o) NS_RETURNS_RETAINED;
 static id hk_ms_bufBytes(id self, SEL c, const void *ptr, NSUInteger len, NSUInteger o) NS_RETURNS_RETAINED;
 static id hk_ms_noCopy(id self, SEL c, void *ptr, NSUInteger len, NSUInteger o, id dealloc) NS_RETURNS_RETAINED;
 static id hk_ms_tex(id self, SEL c, MTLTextureDescriptor *d) NS_RETURNS_RETAINED;
+static id hk_ms_bufTex(id self, SEL c, MTLTextureDescriptor *d, NSUInteger off, NSUInteger bpr) NS_RETURNS_RETAINED;
 static id hk_ms_newHeap(id self, SEL c, id d) NS_RETURNS_RETAINED;
 static id hk_ms_heapBuf(id self, SEL c, NSUInteger len, NSUInteger o) NS_RETURNS_RETAINED;
 static id hk_ms_heapTex(id self, SEL c, MTLTextureDescriptor *d) NS_RETURNS_RETAINED;
+static id hk_ms_sampler(id self, SEL c, MTLSamplerDescriptor *d) NS_RETURNS_RETAINED;
+static id hk_ms_texView1(id self, SEL c, MTLPixelFormat fmt) NS_RETURNS_RETAINED;
+static id hk_ms_texView4(id self, SEL c, MTLPixelFormat fmt, MTLTextureType type, NSRange levels, NSRange slices) NS_RETURNS_RETAINED;
+static id hk_ms_texView5(id self, SEL c, MTLPixelFormat fmt, MTLTextureType type, NSRange levels, NSRange slices, MTLTextureSwizzleChannels swizzle) NS_RETURNS_RETAINED;
 
 /* Absorbs unknown macOS-only selectors sent to concrete iOS Metal classes (logs once, returns 0) while leaving
    respondsToSelector: truthful for apps that check availability before calling. */
@@ -987,22 +1042,91 @@ static id hk_ms_bufBytes(id self, SEL c, const void *ptr, NSUInteger len, NSUInt
     return r;
 }
 static id hk_ms_noCopy(id self, SEL c, void *ptr, NSUInteger len, NSUInteger o, id dealloc) {
-    return ((HKNewNoCopyFn)g_hk_oNoCopy)(self, c, ptr, len, hk_ms_fixOpts(o, "buffer(noCopy)"), dealloc);
+    NSUInteger fixed = hk_ms_fixOpts(o, "buffer(noCopy)");
+    id r = ((HKNewNoCopyFn)g_hk_oNoCopy)(self, c, ptr, len, fixed, dealloc);
+    if (!r) fprintf(stderr, "[HKMetal] newBufferWithBytesNoCopy:%lu options:%#lx (fixed %#lx) FAILED\n",
+                    (unsigned long)len, (unsigned long)o, (unsigned long)fixed);
+    return r;
 }
 static id hk_ms_tex(id self, SEL c, MTLTextureDescriptor *d) {
     hk_ms_fixDesc(d, "texture");
-    return ((HKNewDescFn)g_hk_oTex)(self, c, d);
+    id r = ((HKNewDescFn)g_hk_oTex)(self, c, d);
+    if (!r && d && (d.storageMode == MTLStorageModeMemoryless || d.storageMode == MTLStorageModeShared)) {
+        MTLStorageMode orig = d.storageMode;
+        d.storageMode = MTLStorageModePrivate;
+        r = ((HKNewDescFn)g_hk_oTex)(self, c, d);
+        d.storageMode = orig;
+        fprintf(stderr, "[HKMetal] newTextureWithDescriptor retry storage %lu -> Private ok=%d\n",
+                (unsigned long)orig, r != nil);
+    }
+    if (!r) hk_ms_logTexFail("newTextureWithDescriptor", d);
+    return r;
+}
+static id hk_ms_bufTex(id self, SEL c, MTLTextureDescriptor *d, NSUInteger off, NSUInteger bpr) {
+    hk_ms_fixDesc(d, "buffer texture");
+    id r = ((HKNewBufTexFn)g_hk_oBufTex)(self, c, d, off, bpr);
+    if (!r) {
+        fprintf(stderr, "[HKMetal] buffer newTextureWithDescriptor off=%lu bpr=%lu bufLen=%lu bufStorage=%lu FAILED\n",
+                (unsigned long)off, (unsigned long)bpr,
+                (unsigned long)[(id<MTLBuffer>)self length], (unsigned long)[(id<MTLBuffer>)self storageMode]);
+        hk_ms_logTexFail("buffer newTextureWithDescriptor", d);
+    }
+    return r;
 }
 static id hk_ms_newHeap(id self, SEL c, id d) {
     hk_ms_fixDesc(d, "heap");
-    return ((HKNewDescFn)g_hk_oHeap)(self, c, d);
+    id r = ((HKNewDescFn)g_hk_oHeap)(self, c, d);
+    if (!r) fprintf(stderr, "[HKMetal] newHeapWithDescriptor FAILED\n");
+    return r;
 }
 static id hk_ms_heapBuf(id self, SEL c, NSUInteger len, NSUInteger o) {
-    return ((HKNewBufLenFn)g_hk_oHeapBuf)(self, c, len, hk_ms_fixOpts(o, "heap buffer"));
+    NSUInteger fixed = hk_ms_fixOpts(o, "heap buffer");
+    id r = ((HKNewBufLenFn)g_hk_oHeapBuf)(self, c, len, fixed);
+    if (!r) fprintf(stderr, "[HKMetal] heap newBufferWithLength:%lu options:%#lx FAILED\n",
+                    (unsigned long)len, (unsigned long)fixed);
+    return r;
 }
 static id hk_ms_heapTex(id self, SEL c, MTLTextureDescriptor *d) {
     hk_ms_fixDesc(d, "heap texture");
-    return ((HKNewDescFn)g_hk_oHeapTex)(self, c, d);
+    id r = ((HKNewDescFn)g_hk_oHeapTex)(self, c, d);
+    if (!r) hk_ms_logTexFail("heap newTextureWithDescriptor", d);
+    return r;
+}
+static id hk_ms_sampler(id self, SEL c, MTLSamplerDescriptor *d) {
+    id r = ((HKNewDescFn)g_hk_oSampler)(self, c, d);
+    if (!r) fprintf(stderr, "[HKMetal] newSamplerStateWithDescriptor FAILED (s=%lu t=%lu r=%lu min=%lu mag=%lu mip=%lu aniso=%lu argbuf=%d)\n",
+                    (unsigned long)d.sAddressMode, (unsigned long)d.tAddressMode, (unsigned long)d.rAddressMode,
+                    (unsigned long)d.minFilter, (unsigned long)d.magFilter, (unsigned long)d.mipFilter,
+                    (unsigned long)d.maxAnisotropy, (int)d.supportArgumentBuffers);
+    return r;
+}
+static id hk_ms_texView1(id self, SEL c, MTLPixelFormat fmt) {
+    MTLPixelFormat fixed = hk_ms_fixPixelFormat(fmt);
+    id r = ((HKNewTexView1Fn)g_hk_oTexView1)(self, c, fixed);
+    if (!r) fprintf(stderr, "[HKMetal] newTextureViewWithPixelFormat:%lu (srcFmt=%lu usage=%#lx) FAILED\n",
+                    (unsigned long)fixed, (unsigned long)[(id<MTLTexture>)self pixelFormat],
+                    (unsigned long)[(id<MTLTexture>)self usage]);
+    return r;
+}
+static id hk_ms_texView4(id self, SEL c, MTLPixelFormat fmt, MTLTextureType type, NSRange levels, NSRange slices) {
+    MTLPixelFormat fixed = hk_ms_fixPixelFormat(fmt);
+    id r = ((HKNewTexView4Fn)g_hk_oTexView4)(self, c, fixed, type, levels, slices);
+    if (!r) fprintf(stderr, "[HKMetal] newTextureViewWithPixelFormat:%lu type=%lu levels=%lu+%lu slices=%lu+%lu (srcFmt=%lu usage=%#lx) FAILED\n",
+                    (unsigned long)fixed, (unsigned long)type,
+                    (unsigned long)levels.location, (unsigned long)levels.length,
+                    (unsigned long)slices.location, (unsigned long)slices.length,
+                    (unsigned long)[(id<MTLTexture>)self pixelFormat], (unsigned long)[(id<MTLTexture>)self usage]);
+    return r;
+}
+static id hk_ms_texView5(id self, SEL c, MTLPixelFormat fmt, MTLTextureType type, NSRange levels, NSRange slices, MTLTextureSwizzleChannels swizzle) {
+    MTLPixelFormat fixed = hk_ms_fixPixelFormat(fmt);
+    id r = ((HKNewTexView5Fn)g_hk_oTexView5)(self, c, fixed, type, levels, slices, swizzle);
+    if (!r) fprintf(stderr, "[HKMetal] newTextureViewWithPixelFormat:%lu type=%lu levels=%lu+%lu slices=%lu+%lu swizzle (srcFmt=%lu usage=%#lx) FAILED\n",
+                    (unsigned long)fixed, (unsigned long)type,
+                    (unsigned long)levels.location, (unsigned long)levels.length,
+                    (unsigned long)slices.location, (unsigned long)slices.length,
+                    (unsigned long)[(id<MTLTexture>)self pixelFormat], (unsigned long)[(id<MTLTexture>)self usage]);
+    return r;
 }
 
 typedef id (*HKNewVoidFn)(id, SEL) NS_RETURNS_RETAINED;
@@ -1013,9 +1137,12 @@ typedef id (*HKNewURLFn)(id, SEL, NSURL *, NSError **) NS_RETURNS_RETAINED;
 typedef id (*HKNewDataFn)(id, SEL, dispatch_data_t, NSError **) NS_RETURNS_RETAINED;
 typedef id (*HKNewDescErrFn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
 typedef id (*HKNewFuncNameFn)(id, SEL, NSString *) NS_RETURNS_RETAINED;
+typedef id (*HKNewFuncConstFn)(id, SEL, NSString *, MTLFunctionConstantValues *, NSError **) NS_RETURNS_RETAINED;
 typedef id (*HKNewFuncDescFn)(id, SEL, MTLFunctionDescriptor *, NSError **) NS_RETURNS_RETAINED;
 typedef id (*HKNewPipeErrFn)(id, SEL, MTLRenderPipelineDescriptor *, NSError **) NS_RETURNS_RETAINED;
 typedef id (*HKNewPipeReflFn)(id, SEL, MTLRenderPipelineDescriptor *, NSUInteger, void *, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewCompFnErrFn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewCompDescReflFn)(id, SEL, MTLComputePipelineDescriptor *, NSUInteger, void *, NSError **) NS_RETURNS_RETAINED;
 
 static HKNewVoidFn g_hk_oDefaultLib;
 static HKNewBundleFn g_hk_oDefaultLibBundle;
@@ -1025,14 +1152,26 @@ static HKNewURLFn g_hk_oLibURL;
 static HKNewDataFn g_hk_oLibData;
 static HKNewDescErrFn g_hk_oLibDesc;
 static HKNewFuncNameFn g_hk_oFuncName;
+static HKNewFuncConstFn g_hk_oFuncConst;
 static HKNewFuncDescFn g_hk_oFuncDesc;
 static HKNewPipeErrFn g_hk_oPipeErr;
 static HKNewPipeReflFn g_hk_oPipeRefl;
+static HKNewCompFnErrFn g_hk_oCompFnErr;
+static HKNewCompDescReflFn g_hk_oCompDescRefl;
 
 static id hk_ms_newFunc(id self, SEL c, NSString *name) NS_RETURNS_RETAINED;
 static id hk_ms_newFunc(id self, SEL c, NSString *name) {
     id f = g_hk_oFuncName ? g_hk_oFuncName(self, c, name) : nil;
     if (!f) fprintf(stderr, "[HKMetal] library function NOT FOUND: %s\n", name.UTF8String ?: "?");
+    return f;
+}
+static id hk_ms_newFuncConst(id self, SEL c, NSString *name, MTLFunctionConstantValues *vals, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_newFuncConst(id self, SEL c, NSString *name, MTLFunctionConstantValues *vals, NSError **err) {
+    NSError *localErr = nil;
+    id f = g_hk_oFuncConst ? g_hk_oFuncConst(self, c, name, vals, err ? err : &localErr) : nil;
+    NSError *e = (err && *err) ? *err : localErr;
+    if (!f) fprintf(stderr, "[HKMetal] library function(const) NOT FOUND: %s%s%s\n", name.UTF8String ?: "?",
+                    e ? " -- " : "", e ? (e.localizedDescription.UTF8String ?: "") : "");
     return f;
 }
 static id hk_ms_newFuncDesc(id self, SEL c, MTLFunctionDescriptor *desc, NSError **err) NS_RETURNS_RETAINED;
@@ -1053,6 +1192,11 @@ static void hk_ms_watch_library(id lib) {
         g_hk_oFuncName = (HKNewFuncNameFn)method_getImplementation(m);
         method_setImplementation(m, (IMP)hk_ms_newFunc);
         fprintf(stderr, "[HKMetal] watching library class %s\n", class_getName(L));
+    }
+    Method mc = class_getInstanceMethod(L, NSSelectorFromString(@"newFunctionWithName:constantValues:error:"));
+    if (mc && !g_hk_oFuncConst) {
+        g_hk_oFuncConst = (HKNewFuncConstFn)method_getImplementation(mc);
+        method_setImplementation(mc, (IMP)hk_ms_newFuncConst);
     }
     Method md = class_getInstanceMethod(L, NSSelectorFromString(@"newFunctionWithDescriptor:error:"));
     if (md && !g_hk_oFuncDesc) {
@@ -1213,7 +1357,13 @@ static void hk_ms_check_pipe(MTLRenderPipelineDescriptor *d, const char *what) {
 static id hk_ms_newPipeErr(id self, SEL c, MTLRenderPipelineDescriptor *d, NSError **err) NS_RETURNS_RETAINED;
 static id hk_ms_newPipeErr(id self, SEL c, MTLRenderPipelineDescriptor *d, NSError **err) {
     hk_ms_check_pipe(d, "newRenderPipelineStateWithDescriptor:error:");
-    return g_hk_oPipeErr ? g_hk_oPipeErr(self, c, d, err) : nil;
+    NSError *localErr = nil;
+    id p = g_hk_oPipeErr ? g_hk_oPipeErr(self, c, d, err ? err : &localErr) : nil;
+    NSError *e = (err && *err) ? *err : localErr;
+    if (!p)
+        fprintf(stderr, "[HKMetal] PSO(err) FAILED label=%s err=%s\n", d.label.UTF8String ?: "",
+                e ? (e.localizedDescription.UTF8String ?: "") : "(none)");
+    return p;
 }
 /* reflection is an out-parameter (MTLAutoreleasedRenderPipelineReflection *), not an object: keep it out of ARC. */
 static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUInteger o, void *refl, NSError **err) NS_RETURNS_RETAINED;
@@ -1224,10 +1374,34 @@ static id hk_ms_newPipeRefl(id self, SEL c, MTLRenderPipelineDescriptor *d, NSUI
         fprintf(stderr, "[HKMetal] PSO begin label=%s vertex=%s fragment=%s\n",
                 d.label.UTF8String ?: "", d.vertexFunction ? "yes" : "NIL", d.fragmentFunction ? "yes" : "NIL");
     hk_ms_check_pipe(d, "newRenderPipelineStateWithDescriptor:options:reflection:error:");
-    id p = g_hk_oPipeRefl ? g_hk_oPipeRefl(self, c, d, o, refl, err) : nil;
-    if (n < 120)
+    NSError *localErr = nil;
+    id p = g_hk_oPipeRefl ? g_hk_oPipeRefl(self, c, d, o, refl, err ? err : &localErr) : nil;
+    NSError *e = (err && *err) ? *err : localErr;
+    if (n < 120 || !p)
         fprintf(stderr, "[HKMetal] PSO end label=%s ok=%d%s%s\n", d.label.UTF8String ?: "", p != nil,
-                (err && *err) ? " err=" : "", (err && *err) ? ((*err).localizedDescription.UTF8String ?: "") : "");
+                e ? " err=" : "", e ? (e.localizedDescription.UTF8String ?: "") : "");
+    return p;
+}
+static id hk_ms_newCompFnErr(id self, SEL c, id fn, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_newCompFnErr(id self, SEL c, id fn, NSError **err) {
+    NSError *localErr = nil;
+    id p = g_hk_oCompFnErr ? g_hk_oCompFnErr(self, c, fn, err ? err : &localErr) : nil;
+    NSError *e = (err && *err) ? *err : localErr;
+    if (!p)
+        fprintf(stderr, "[HKMetal] compute PSO(fn) FAILED name=%s err=%s\n",
+                [fn respondsToSelector:@selector(name)] ? ([(id<MTLFunction>)fn name].UTF8String ?: "") : "",
+                e ? (e.localizedDescription.UTF8String ?: "") : "(none)");
+    return p;
+}
+static id hk_ms_newCompDescRefl(id self, SEL c, MTLComputePipelineDescriptor *d, NSUInteger o, void *refl, NSError **err) NS_RETURNS_RETAINED;
+static id hk_ms_newCompDescRefl(id self, SEL c, MTLComputePipelineDescriptor *d, NSUInteger o, void *refl, NSError **err) {
+    NSError *localErr = nil;
+    id p = g_hk_oCompDescRefl ? g_hk_oCompDescRefl(self, c, d, o, refl, err ? err : &localErr) : nil;
+    NSError *e = (err && *err) ? *err : localErr;
+    if (!p)
+        fprintf(stderr, "[HKMetal] compute PSO(desc) FAILED label=%s fn=%s err=%s\n",
+                d.label.UTF8String ?: "", d.computeFunction.name.UTF8String ?: "NIL",
+                e ? (e.localizedDescription.UTF8String ?: "") : "(none)");
     return p;
 }
 
@@ -1323,13 +1497,19 @@ static void hk_install_mac_metal_compat(void) {
                 else class_addMethod(BUF, dmrSel, (IMP)hk_ms_didModifyRange, "v@:{_NSRange=QQ}");
             }
 
-            Class BL = Nil, RE = Nil, SE = Nil, TEX = Nil, CB = Nil;
+            Class BL = Nil, RE = Nil, SE = Nil, CE = Nil, AE = Nil, TEX = Nil, CB = Nil;
             id<MTLCommandQueue> q = [dev newCommandQueue];
             id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
             if (cb) {
                 CB = object_getClass(cb);
                 id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
                 if (bl) { BL = object_getClass(bl); [bl endEncoding]; }
+                id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                if (ce) { CE = object_getClass(ce); [ce endEncoding]; }
+                if ([dev supportsRaytracing]) {
+                    id<MTLAccelerationStructureCommandEncoder> ae = [cb accelerationStructureCommandEncoder];
+                    if (ae) { AE = object_getClass(ae); [ae endEncoding]; }
+                }
 
                 MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                               width:4
@@ -1363,6 +1543,8 @@ static void hk_install_mac_metal_compat(void) {
             hk_ms_absorb_missing(BL);
             hk_ms_absorb_missing(RE);
             hk_ms_absorb_missing(SE);
+            hk_ms_absorb_missing(CE);
+            hk_ms_absorb_missing(AE);
 
             Method m;
             if ((m = class_getInstanceMethod(D, @selector(newBufferWithLength:options:))))
@@ -1375,6 +1557,20 @@ static void hk_install_mac_metal_compat(void) {
                 g_hk_oTex = method_setImplementation(m, (IMP)hk_ms_tex);
             if ((m = class_getInstanceMethod(D, @selector(newHeapWithDescriptor:))))
                 g_hk_oHeap = method_setImplementation(m, (IMP)hk_ms_newHeap);
+            if ((m = class_getInstanceMethod(D, @selector(newSamplerStateWithDescriptor:))))
+                g_hk_oSampler = method_setImplementation(m, (IMP)hk_ms_sampler);
+            if (BUF) {
+                if ((m = class_getInstanceMethod(BUF, @selector(newTextureWithDescriptor:offset:bytesPerRow:))))
+                    g_hk_oBufTex = method_setImplementation(m, (IMP)hk_ms_bufTex);
+            }
+            if (TEX) {
+                if ((m = class_getInstanceMethod(TEX, @selector(newTextureViewWithPixelFormat:))))
+                    g_hk_oTexView1 = method_setImplementation(m, (IMP)hk_ms_texView1);
+                if ((m = class_getInstanceMethod(TEX, @selector(newTextureViewWithPixelFormat:textureType:levels:slices:))))
+                    g_hk_oTexView4 = method_setImplementation(m, (IMP)hk_ms_texView4);
+                if ((m = class_getInstanceMethod(TEX, @selector(newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:))))
+                    g_hk_oTexView5 = method_setImplementation(m, (IMP)hk_ms_texView5);
+            }
             if (H) {
                 if ((m = class_getInstanceMethod(H, @selector(newBufferWithLength:options:))))
                     g_hk_oHeapBuf = method_setImplementation(m, (IMP)hk_ms_heapBuf);
@@ -1429,6 +1625,14 @@ static void hk_install_mac_metal_compat(void) {
                 g_hk_oPipeRefl = (HKNewPipeReflFn)method_getImplementation(m);
                 method_setImplementation(m, (IMP)hk_ms_newPipeRefl);
             }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newComputePipelineStateWithFunction:error:")))) {
+                g_hk_oCompFnErr = (HKNewCompFnErrFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_newCompFnErr);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newComputePipelineStateWithDescriptor:options:reflection:error:")))) {
+                g_hk_oCompDescRefl = (HKNewCompDescReflFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_newCompDescRefl);
+            }
 
             hk_ms_add(D, NSSelectorFromString(@"isDepth24Stencil8PixelFormatSupported"), (IMP)hk_ms_no, "B@:");
             hk_ms_add(D, NSSelectorFromString(@"depth24Stencil8PixelFormatSupported"), (IMP)hk_ms_no, "B@:");
@@ -1436,6 +1640,7 @@ static void hk_install_mac_metal_compat(void) {
             hk_ms_add(D, NSSelectorFromString(@"headless"), (IMP)hk_ms_no, "B@:");
             hk_ms_add(D, NSSelectorFromString(@"isLowPower"), (IMP)hk_ms_no, "B@:");
             hk_ms_add(D, NSSelectorFromString(@"isRemovable"), (IMP)hk_ms_no, "B@:");
+            hk_ms_add(D, NSSelectorFromString(@"recommendedMaxWorkingSetSize"), (IMP)hk_ms_recommendedMaxWorkingSetSize, "Q@:");
             hk_ms_add(D, NSSelectorFromString(@"setShouldMaximizeConcurrentCompilation:"), (IMP)hk_ms_setMaximize, "v@:B");
             hk_ms_add(D, NSSelectorFromString(@"shouldMaximizeConcurrentCompilation"), (IMP)hk_ms_no, "B@:");
             hk_ms_add(B, NSSelectorFromString(@"didModifyRange:"), (IMP)hk_ms_nopRange, "v@:{_NSRange=QQ}");

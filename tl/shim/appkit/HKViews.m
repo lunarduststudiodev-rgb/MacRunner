@@ -1556,4 +1556,7 @@ static NSDocumentController *g_doc_controller;
 - (void)openDocumentWithContentsOfURL:(NSURL *)url display:(BOOL)display completionHandler:(void (^)(NSDocument *, BOOL, NSError *))completionHandler {
     if (completionHandler) completionHandler(nil, NO, nil);
 }
+- (NSArray<NSURL *> *)recentDocumentURLs { return @[]; }
+- (void)noteNewRecentDocumentURL:(NSURL *)url { (void)url; }
+- (void)clearRecentDocuments:(id)sender { (void)sender; }
 @end

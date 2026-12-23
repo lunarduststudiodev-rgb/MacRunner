@@ -118,6 +118,7 @@ const char *tl_missing_name(int index);
 /* Deduplicated ring buffer of recent compatibility gaps, dumped async-signal-safely on crash. */
 void tl_gap_record(const char *kind, const char *detail);
 void tl_gap_dump_fd(int fd);
+void tl_dump_guest_frames_fd(void *const *frames, int nframes, uint64_t pc, uint64_t lr, int fd);
 
 /* The usual TlHost.map_install_name on iOS: a macOS framework path to iOS's
    (no Versions/X; Mac Catalyst's /System/iOSSupport copies to the originals),

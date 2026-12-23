@@ -212,6 +212,16 @@ void henge_ios_jit_log_signal_context(void *vctx, int fd)
     if (n > 0) (void)write(fd, buf, (size_t)n);
 }
 
+void henge_ios_jit_signal_pc_lr(void *vctx, uint64_t *out_pc, uint64_t *out_lr)
+{
+    if (out_pc) *out_pc = 0;
+    if (out_lr) *out_lr = 0;
+    if (vctx == NULL) return;
+    ucontext_t *uc = (ucontext_t *)vctx;
+    if (out_pc) *out_pc = (uint64_t)uc->uc_mcontext->__ss.__pc;
+    if (out_lr) *out_lr = (uint64_t)uc->uc_mcontext->__ss.__lr;
+}
+
 void henge_ios_jit_install_trap_handler(void)
 {
     struct sigaction sa;
