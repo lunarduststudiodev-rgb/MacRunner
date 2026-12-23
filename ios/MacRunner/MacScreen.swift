@@ -19,7 +19,6 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     private var lastWarpSeq: UInt64 = 0
     private var warpedDuringDrag = false
     private var lastUIKitPointerTime: CFTimeInterval = 0
-    private var lastGcScrollTime: CFTimeInterval = 0
     private var hwModifierFlags: UInt = 0
     private var activeModifiers: UInt { hwModifierFlags | sticky.flags }
     private var sawAppLock = false
@@ -41,6 +40,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     private let arrow = CAShapeLayer()
     private var touchGestures: [UIGestureRecognizer] = []
     private var padGestures: [UIGestureRecognizer] = []
+    private var indirectScrollGestures: [UIGestureRecognizer] = []
 
     /// Trackpad mode: fingers work the pointer as on a Mac's trackpad. Off (default): direct touch & native iPadOS pointer.
     static let trackpadKey = "henge.macapps.trackpad"
@@ -94,15 +94,26 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
             addGestureRecognizer(g)
         }
         // A mouse or trackpad attached to the device: split discrete scroll wheel (zoom in Blender/3D apps) from
-        // continuous trackpad/Magic Mouse scrolling (smooth pan/scroll).
+        // continuous trackpad/Magic Mouse scrolling (smooth pan/orbit) and trackpad pinch-to-zoom.
         let discreteWheel = UIPanGestureRecognizer(target: self, action: #selector(discreteWheelScrolled(_:)))
+        discreteWheel.minimumNumberOfTouches = 0
+        discreteWheel.maximumNumberOfTouches = 0
         discreteWheel.allowedScrollTypesMask = .discrete
-        discreteWheel.allowedTouchTypes = []
+        discreteWheel.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        discreteWheel.delegate = self
         let continuousWheel = UIPanGestureRecognizer(target: self, action: #selector(continuousWheelScrolled(_:)))
+        continuousWheel.minimumNumberOfTouches = 0
+        continuousWheel.maximumNumberOfTouches = 0
         continuousWheel.allowedScrollTypesMask = .continuous
-        continuousWheel.allowedTouchTypes = []
+        continuousWheel.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        continuousWheel.delegate = self
+        let trackpadPinch = UIPinchGestureRecognizer(target: self, action: #selector(trackpadPinched(_:)))
+        trackpadPinch.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        trackpadPinch.delegate = self
+        indirectScrollGestures = [discreteWheel, continuousWheel, trackpadPinch]
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
         hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        hover.delegate = self
         let pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(pencilHovered(_:)))
         pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged(_:)))
@@ -113,7 +124,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         let rightClick = UITapGestureRecognizer(target: self, action: #selector(rightClicked(_:)))
         rightClick.buttonMaskRequired = .secondary
         rightClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
-        for g in [discreteWheel, continuousWheel, hover, pencilHover, drag, click, rightClick] as [UIGestureRecognizer] {
+        for g in [discreteWheel, continuousWheel, trackpadPinch, hover, pencilHover, drag, click, rightClick] as [UIGestureRecognizer] {
             addGestureRecognizer(g)
         }
         let pencilInteraction = UIPencilInteraction()
@@ -351,13 +362,32 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
         henge_tl_app_mouse_button(type, cursor.x, cursor.y, clicks, activeModifiers, Int32(btn))
     }
 
+    private var gcScrollAccumX: Float = 0
+    private var gcScrollAccumY: Float = 0
     private func gcMouseScrolled(_ x: Float, _ y: Float) {
+        // On iPadOS, UIPanGestureRecognizer (.discrete / .continuous) handles both mouse wheels and Magic Keyboard
+        // trackpads accurately when unlocked (matching Moonlight & UTM). GCMouse.scroll fires for both devices
+        // without distinguishing discrete vs continuous and emits multi-frame smoothing ramps, so only use it while
+        // pointer lock suppresses UIKit scroll gestures.
+        guard PointerLock.isLocked else { return }
         guard x.isFinite, y.isFinite, (abs(x) > 0.001 || abs(y) > 0.001) else { return }
         exitPencilProximityIfNeeded()
-        lastGcScrollTime = CACurrentMediaTime()
         let sx: Float = abs(y) > abs(x) * 3 ? 0 : x
         let sy: Float = abs(x) > abs(y) * 3 ? 0 : y
-        henge_tl_app_scroll(cursor.x, cursor.y, CGFloat(sx) * 3.0, CGFloat(sy) * 3.0, 0)
+        if (sy > 0 && gcScrollAccumY < 0) || (sy < 0 && gcScrollAccumY > 0) { gcScrollAccumY = 0 }
+        if (sx > 0 && gcScrollAccumX < 0) || (sx < 0 && gcScrollAccumX > 0) { gcScrollAccumX = 0 }
+        gcScrollAccumX += sx
+        gcScrollAccumY += sy
+        while abs(gcScrollAccumY) >= 0.8 {
+            let step: Float = gcScrollAccumY > 0 ? 1 : -1
+            henge_tl_app_scroll(cursor.x, cursor.y, 0, CGFloat(step), 0)
+            gcScrollAccumY -= step * 0.8
+        }
+        while abs(gcScrollAccumX) >= 0.8 {
+            let step: Float = gcScrollAccumX > 0 ? 1 : -1
+            henge_tl_app_scroll(cursor.x, cursor.y, CGFloat(step), 0, 0)
+            gcScrollAccumX -= step * 0.8
+        }
     }
 
     private func applyMode() {
@@ -367,7 +397,9 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     }
 
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        padGestures.contains(g) && padGestures.contains(other)
+        if padGestures.contains(g) && padGestures.contains(other) { return true }
+        if indirectScrollGestures.contains(g) || indirectScrollGestures.contains(other) { return true }
+        return false
     }
 
     /// The arrow at the pointer (the stage is flipped: Core Animation converts).
@@ -429,11 +461,28 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     private var lastPadScroll = CGPoint.zero
     @objc private func padScrolled(_ g: UIPanGestureRecognizer) {
         let t = g.translation(in: self)
-        let phase: Int32 = g.state == .began ? 1 : (g.state == .ended || g.state == .cancelled) ? 8 : 4
-        if g.state == .began { lastPadScroll = .zero }
         let s = max(shown, 0.01)
-        henge_tl_app_scroll(cursor.x, cursor.y, (t.x - lastPadScroll.x) * 3.0 / s, (t.y - lastPadScroll.y) * 3.0 / s, phase)
-        lastPadScroll = t
+        switch g.state {
+        case .began:
+            lastPadScroll = t
+            henge_tl_app_scroll(cursor.x, cursor.y, t.x / s, t.y / s, 1)
+        case .changed:
+            let dx = (t.x - lastPadScroll.x) / s
+            let dy = (t.y - lastPadScroll.y) / s
+            lastPadScroll = t
+            if abs(dx) > 0.001 || abs(dy) > 0.001 {
+                henge_tl_app_scroll(cursor.x, cursor.y, dx, dy, 4)
+            }
+        case .ended, .cancelled, .failed:
+            let dx = (t.x - lastPadScroll.x) / s
+            let dy = (t.y - lastPadScroll.y) / s
+            if abs(dx) > 0.001 || abs(dy) > 0.001 {
+                henge_tl_app_scroll(cursor.x, cursor.y, dx, dy, 4)
+            }
+            henge_tl_app_scroll(cursor.x, cursor.y, 0, 0, 8)
+            lastPadScroll = .zero
+        default: break
+        }
     }
 
     @objc private func padHeld(_ g: UILongPressGestureRecognizer) {
@@ -675,41 +724,188 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate, UI
     }
 
     private var lastScroll = CGPoint.zero
+    private var lastScrollPos = CGPoint.zero
     @objc private func scrolled(_ g: UIPanGestureRecognizer) {
-        let t = g.translation(in: self), p = mac(g.location(in: self))
-        let phase: Int32 = g.state == .began ? 1 : (g.state == .ended || g.state == .cancelled) ? 8 : 4
-        if g.state == .began { lastScroll = .zero }
+        let t = g.translation(in: self)
         let s = max(shown, 0.01)
-        henge_tl_app_scroll(p.x, p.y, (t.x - lastScroll.x) * 3.0 / s, (t.y - lastScroll.y) * 3.0 / s, phase)
-        lastScroll = t
+        switch g.state {
+        case .began:
+            lastScrollPos = mac(g.location(in: self))
+            lastScroll = t
+            henge_tl_app_scroll(lastScrollPos.x, lastScrollPos.y, t.x / s, t.y / s, 1)
+        case .changed:
+            lastScrollPos = mac(g.location(in: self))
+            let dx = (t.x - lastScroll.x) / s
+            let dy = (t.y - lastScroll.y) / s
+            lastScroll = t
+            if abs(dx) > 0.001 || abs(dy) > 0.001 {
+                henge_tl_app_scroll(lastScrollPos.x, lastScrollPos.y, dx, dy, 4)
+            }
+        case .ended, .cancelled, .failed:
+            let dx = (t.x - lastScroll.x) / s
+            let dy = (t.y - lastScroll.y) / s
+            if abs(dx) > 0.001 || abs(dy) > 0.001 {
+                henge_tl_app_scroll(lastScrollPos.x, lastScrollPos.y, dx, dy, 4)
+            }
+            henge_tl_app_scroll(lastScrollPos.x, lastScrollPos.y, 0, 0, 8)
+            lastScroll = .zero
+        default: break
+        }
     }
 
+    private var lastDiscreteScroll = CGPoint.zero
+    private var discreteAccumX: CGFloat = 0
+    private var discreteAccumY: CGFloat = 0
+    private var discreteSentTick = false
+    private var scrollLogCount = 0
+
     @objc private func discreteWheelScrolled(_ g: UIPanGestureRecognizer) {
-        if PointerLock.isLocked || CACurrentMediaTime() - lastGcScrollTime < 0.25 { return }
-        guard g.state == .began || g.state == .changed else { return }
+        if PointerLock.isLocked { return }
         let t = g.translation(in: self)
-        g.setTranslation(.zero, in: self)
-        guard abs(t.x) > 0.01 || abs(t.y) > 0.01 else { return }
-        exitPencilProximityIfNeeded()
-        let p = mac(g.location(in: self))
-        moveCursor(to: p)
-        let s = max(shown, 0.01)
-        let sx: CGFloat = abs(t.y) > abs(t.x) * 3 ? 0 : t.x / s
-        let sy: CGFloat = abs(t.x) > abs(t.y) * 3 ? 0 : t.y / s
-        henge_tl_app_scroll(cursor.x, cursor.y, sx, sy, 0)
+        if g.state == .began {
+            lastDiscreteScroll = .zero
+            discreteAccumX = 0
+            discreteAccumY = 0
+            discreteSentTick = false
+        }
+        if g.state == .began || g.state == .changed {
+            exitPencilProximityIfNeeded()
+            moveCursor(to: mac(g.location(in: self)))
+        }
+        let dx = t.x - lastDiscreteScroll.x
+        let dy = t.y - lastDiscreteScroll.y
+        lastDiscreteScroll = t
+
+        // Filter cross-axis noise when scrolling predominantly along one axis.
+        let fx: CGFloat = abs(dy) > abs(dx) * 3 ? 0 : dx
+        let fy: CGFloat = abs(dx) > abs(dy) * 3 ? 0 : dy
+
+        // Reset accumulator immediately on direction reversal so scroll feels crisp.
+        if (fy > 0 && discreteAccumY < 0) || (fy < 0 && discreteAccumY > 0) { discreteAccumY = 0 }
+        if (fx > 0 && discreteAccumX < 0) || (fx < 0 && discreteAccumX > 0) { discreteAccumX = 0 }
+        discreteAccumX += fx
+        discreteAccumY += fy
+
+        // On iPadOS, one physical scroll wheel notch produces ~18-40pt of translation across 1+ callbacks.
+        // Accumulate into discrete ±1 ticks so Blender zooms 1 step per wheel notch instead of 1 per frame,
+        // and flush 1 tick on .ended/.cancelled if a slow/small notch stayed below threshold.
+        let detent: CGFloat = 20.0
+        var ticksY = 0
+        var ticksX = 0
+        while abs(discreteAccumY) >= detent && ticksY < 4 {
+            let step: CGFloat = discreteAccumY > 0 ? 1.0 : -1.0
+            henge_tl_app_scroll(cursor.x, cursor.y, 0, step, 0)
+            discreteAccumY -= step * detent
+            discreteSentTick = true
+            ticksY += 1
+        }
+        while abs(discreteAccumX) >= detent && ticksX < 4 {
+            let step: CGFloat = discreteAccumX > 0 ? 1.0 : -1.0
+            henge_tl_app_scroll(cursor.x, cursor.y, step, 0, 0)
+            discreteAccumX -= step * detent
+            discreteSentTick = true
+            ticksX += 1
+        }
+
+        if g.state == .ended || g.state == .cancelled || g.state == .failed {
+            if !discreteSentTick {
+                if abs(discreteAccumY) >= 1.0 && abs(discreteAccumY) >= abs(discreteAccumX) {
+                    let step: CGFloat = discreteAccumY > 0 ? 1.0 : -1.0
+                    henge_tl_app_scroll(cursor.x, cursor.y, 0, step, 0)
+                    ticksY += 1
+                } else if abs(discreteAccumX) >= 1.0 {
+                    let step: CGFloat = discreteAccumX > 0 ? 1.0 : -1.0
+                    henge_tl_app_scroll(cursor.x, cursor.y, step, 0, 0)
+                    ticksX += 1
+                }
+            }
+            if scrollLogCount < 30 {
+                scrollLogCount += 1
+                HengeLog.log("input", "scroll discrete end state=\(g.state.rawValue) total=(\(Int(t.x)),\(Int(t.y))) ticks=(\(ticksX),\(ticksY))")
+            }
+            lastDiscreteScroll = .zero
+            discreteAccumX = 0
+            discreteAccumY = 0
+            discreteSentTick = false
+        } else if (ticksX != 0 || ticksY != 0 || abs(dx) >= 0.5 || abs(dy) >= 0.5), scrollLogCount < 30 {
+            scrollLogCount += 1
+            HengeLog.log("input", "scroll discrete state=\(g.state.rawValue) d=(\(String(format: "%.1f", Double(dx))),\(String(format: "%.1f", Double(dy)))) t=(\(Int(t.x)),\(Int(t.y))) ticks=(\(ticksX),\(ticksY))")
+        }
     }
 
     private var lastContinuousScroll = CGPoint.zero
+    private var continuousScrollActive = false
     @objc private func continuousWheelScrolled(_ g: UIPanGestureRecognizer) {
-        if PointerLock.isLocked || CACurrentMediaTime() - lastGcScrollTime < 0.25 { return }
-        exitPencilProximityIfNeeded()
-        let t = g.translation(in: self), p = mac(g.location(in: self))
-        moveCursor(to: p)
-        let phase: Int32 = g.state == .began ? 1 : (g.state == .ended || g.state == .cancelled) ? 8 : 4
-        if g.state == .began { lastContinuousScroll = .zero }
+        if PointerLock.isLocked { return }
+        let t = g.translation(in: self)
         let s = max(shown, 0.01)
-        henge_tl_app_scroll(cursor.x, cursor.y, (t.x - lastContinuousScroll.x) * 3.0 / s, (t.y - lastContinuousScroll.y) * 3.0 / s, phase)
-        lastContinuousScroll = t
+        switch g.state {
+        case .began:
+            exitPencilProximityIfNeeded()
+            moveCursor(to: mac(g.location(in: self)))
+            lastContinuousScroll = t
+            continuousScrollActive = true
+            // Send NSEventPhaseBegan so Blender enters multi_touch_scroll_ before deltas arrive.
+            henge_tl_app_scroll(cursor.x, cursor.y, t.x / s, t.y / s, 1)
+            if scrollLogCount < 30 {
+                scrollLogCount += 1
+                HengeLog.log("input", "scroll continuous began t=(\(String(format: "%.1f", Double(t.x))),\(String(format: "%.1f", Double(t.y)))) s=\(String(format: "%.2f", Double(s)))")
+            }
+        case .changed:
+            exitPencilProximityIfNeeded()
+            moveCursor(to: mac(g.location(in: self)))
+            let dx = (t.x - lastContinuousScroll.x) / s
+            let dy = (t.y - lastContinuousScroll.y) / s
+            lastContinuousScroll = t
+            if !continuousScrollActive {
+                continuousScrollActive = true
+                henge_tl_app_scroll(cursor.x, cursor.y, dx, dy, 1)
+            } else if abs(dx) > 0.001 || abs(dy) > 0.001 {
+                henge_tl_app_scroll(cursor.x, cursor.y, dx, dy, 4)
+            }
+        case .ended, .cancelled, .failed:
+            if continuousScrollActive {
+                let dx = (t.x - lastContinuousScroll.x) / s
+                let dy = (t.y - lastContinuousScroll.y) / s
+                if abs(dx) > 0.001 || abs(dy) > 0.001 {
+                    henge_tl_app_scroll(cursor.x, cursor.y, dx, dy, 4)
+                }
+                // End with zero delta and NSEventPhaseEnded (8): Blender clears multi_touch_scroll_ before
+                // checking deltaX/deltaY, so a non-zero ended event would fire a stray wheel zoom tick.
+                henge_tl_app_scroll(cursor.x, cursor.y, 0, 0, 8)
+                if scrollLogCount < 30 {
+                    scrollLogCount += 1
+                    HengeLog.log("input", "scroll continuous end state=\(g.state.rawValue) total=(\(Int(t.x)),\(Int(t.y)))")
+                }
+            }
+            continuousScrollActive = false
+            lastContinuousScroll = .zero
+        default:
+            break
+        }
+    }
+
+    @objc private func trackpadPinched(_ g: UIPinchGestureRecognizer) {
+        if PointerLock.isLocked { return }
+        switch g.state {
+        case .began:
+            exitPencilProximityIfNeeded()
+            moveCursor(to: mac(g.location(in: self)))
+            g.scale = 1.0
+            henge_tl_app_magnify(cursor.x, cursor.y, 0, 1)
+        case .changed:
+            exitPencilProximityIfNeeded()
+            moveCursor(to: mac(g.location(in: self)))
+            let mag = g.scale - 1.0
+            g.scale = 1.0
+            if abs(mag) > 0.0001 {
+                henge_tl_app_magnify(cursor.x, cursor.y, mag, 4)
+            }
+        case .ended, .cancelled, .failed:
+            henge_tl_app_magnify(cursor.x, cursor.y, 0, 8)
+        default:
+            break
+        }
     }
 
     @objc private func pressed(_ g: UILongPressGestureRecognizer) {

@@ -676,6 +676,15 @@ void henge_tl_app_scroll(double sx, double sy, double dx, double dy, int phase) 
     }
 }
 
+void henge_tl_app_magnify(double sx, double sy, double magnification, int phase) {
+    CGPoint local = CGPointZero;
+    NSWindow *w = window_at(sx, sy, &local) ?: NSApp.keyWindow ?: shown().lastObject;
+    if (w) {
+        if (!window_at(sx, sy, &local)) local = CGPointMake(sx - w.frame.origin.x, sy - w.frame.origin.y);
+        hk_post_magnify(w, local, magnification, (NSEventPhase)phase);
+    }
+}
+
 void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsigned long flags) {
     NSWindow *w = NSApp.keyWindow ?: shown().lastObject;
     if (!w) return;

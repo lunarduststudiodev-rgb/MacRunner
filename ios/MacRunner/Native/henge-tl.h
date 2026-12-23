@@ -91,6 +91,7 @@ void henge_tl_app_tablet_mouse(int type, double x, double y, int clicks, unsigne
                                float pressure, double tilt_x, double tilt_y, float rotation, int device_type);
 void henge_tl_app_tablet_proximity(double x, double y, int entering, int device_type);
 void henge_tl_app_scroll(double x, double y, double dx, double dy, int phase);
+void henge_tl_app_magnify(double x, double y, double magnification, int phase);
 void henge_tl_app_key(int down, unsigned short keycode, const char *chars, unsigned long flags);
 void henge_tl_app_flags_changed(unsigned long flags);
 void henge_tl_app_mouse_delta(double dx, double dy, unsigned long flags);

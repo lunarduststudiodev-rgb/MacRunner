@@ -502,6 +502,7 @@ void hk_post_tablet_mouse(NSWindow *window, NSEventType type, CGPoint location, 
                           float pressure, NSPoint tilt, float rotation, NSUInteger deviceType);
 void hk_post_tablet_proximity(NSWindow *window, CGPoint location, BOOL entering, NSUInteger deviceType);
 void hk_post_scroll(NSWindow *window, CGPoint location, CGFloat dx, CGFloat dy, NSEventPhase phase);
+void hk_post_magnify(NSWindow *window, CGPoint location, CGFloat magnification, NSEventPhase phase);
 void hk_post_key(NSWindow *window, NSEventType type, unsigned short keycode, NSString *chars, NSString *unmod, NSEventModifierFlags flags);
 void hk_post_flags_changed(NSWindow *window, NSEventModifierFlags flags);
 uint64_t hk_mouse_warp_sync(double *x, double *y);

@@ -163,7 +163,8 @@ static void hk_views_draw_text(NSString *s, NSFont *font, NSColor *color, NSRect
 - (void)reflectScrolledClipView:(NSClipView *)clipView {}
 - (void)scrollWheel:(NSEvent *)event {
     NSPoint o = _contentView.documentVisibleRect.origin;
-    [_contentView scrollToPoint:NSMakePoint(o.x - event.scrollingDeltaX, o.y + event.scrollingDeltaY)];
+    CGFloat scale = event.hasPreciseScrollingDeltas ? 1.0 : (_lineScroll > 0 ? _lineScroll : 10.0);
+    [_contentView scrollToPoint:NSMakePoint(o.x - event.scrollingDeltaX * scale, o.y + event.scrollingDeltaY * scale)];
 }
 @end
 

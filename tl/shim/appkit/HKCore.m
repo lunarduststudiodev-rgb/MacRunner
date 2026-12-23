@@ -1320,7 +1320,7 @@ NSArray<NSWindow *> *hk_visible_windows(void) {
     NSPoint _location;
     NSInteger _clicks, _button, _number;
     float _pressure;
-    CGFloat _dx, _dy;
+    CGFloat _dx, _dy, _magnification;
     BOOL _precise;
     NSEventPhase _phase, _momentum;
     unsigned short _keyCode;
@@ -1367,7 +1367,7 @@ static NSInteger g_event_number;
 - (short)subtype { return _subtype; }
 - (NSInteger)data1 { return _data1; }
 - (NSInteger)data2 { return _data2; }
-- (CGFloat)magnification { return 0; }
+- (CGFloat)magnification { return _magnification; }
 - (NSTrackingArea *)trackingArea { return nil; }
 - (void *)eventRef { return NULL; }
 - (void *)CGEvent { return (__bridge void *)self; } /* the CGEvent functions read their fields from the NSEvent (HKMacC.m) */
@@ -1395,7 +1395,7 @@ static NSInteger g_event_number;
     NSEvent *e = [NSEvent new];
     e->_type = _type, e->_flags = _flags, e->_time = _time, e->_window = _window, e->_windowNumber = _windowNumber;
     e->_location = _location, e->_clicks = _clicks, e->_button = _button, e->_number = _number, e->_pressure = _pressure;
-    e->_dx = _dx, e->_dy = _dy, e->_precise = _precise, e->_phase = _phase, e->_momentum = _momentum;
+    e->_dx = _dx, e->_dy = _dy, e->_magnification = _magnification, e->_precise = _precise, e->_phase = _phase, e->_momentum = _momentum;
     e->_keyCode = _keyCode, e->_chars = _chars, e->_unmod = _unmod, e->_repeat = _repeat, e->_subtype = _subtype;
     e->_data1 = _data1, e->_data2 = _data2;
     e->_tilt = _tilt, e->_rotation = _rotation, e->_tangentialPressure = _tangentialPressure;
@@ -2084,6 +2084,15 @@ void hk_post_scroll(NSWindow *window, CGPoint location, CGFloat dx, CGFloat dy, 
         BOOL precise = (phase != NSEventPhaseNone);
         NSEvent *e = [NSEvent hk_eventWithType:NSEventTypeScrollWheel window:window location:location modifiers:g_modifiers clickCount:0 button:0];
         post_on_queue([e hk_withDeltaX:dx deltaY:dy precise:precise phase:phase]);
+    }
+}
+
+void hk_post_magnify(NSWindow *window, CGPoint location, CGFloat magnification, NSEventPhase phase) {
+    @autoreleasepool {
+        NSEvent *e = [NSEvent hk_eventWithType:NSEventTypeMagnify window:window location:location modifiers:g_modifiers clickCount:0 button:0];
+        e->_magnification = magnification;
+        e->_phase = phase;
+        post_on_queue(e);
     }
 }
 
