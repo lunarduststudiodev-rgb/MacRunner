@@ -211,11 +211,24 @@ PASS_UP(pressureChangeWithEvent) PASS_UP(beginGestureWithEvent) PASS_UP(endGestu
     ((void (*)(id, SEL))objc_msgSend)(gc, @selector(restoreGraphicsState));
 }
 
+static BOOL hk_is_metal_layer(CALayer *layer) {
+    static Class ml;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ml = objc_getClass("CAMetalLayer"); });
+    return ml && [layer isKindOfClass:ml];
+}
+
 /* Core Animation calls this instead of drawLayer:inContext: when the delegate has it: a view that wants
    updateLayer gets that, any other draws into a bitmap that becomes the layer's contents. */
 - (void)displayLayer:(CALayer *)layer {
     if ([self wantsUpdateLayer]) {
         [self updateLayer];
+        return;
+    }
+    if (hk_is_metal_layer(layer)) {
+        /* Never assign a software CGBitmapContext CGImage to CAMetalLayer.contents — that clobbers the live Metal
+           swapchain with a blank image (e.g. Blender's CocoaMetalView overrides drawRect: to trigger Metal redraws). */
+        if ([self hk_draws]) [self drawRect:_bounds];
         return;
     }
     if (![self hk_draws]) return;
