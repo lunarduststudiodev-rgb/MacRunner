@@ -443,7 +443,9 @@ int henge_tl_info(const char *path, HengeTlInfo *info, char *err, size_t errlen)
     int appkit = 0, swiftui = 0, catalyst = 0;
     scan_file(info->executable, info, &appkit, &swiftui, &catalyst);
     if (S_ISDIR(st.st_mode)) scan_frameworks(path, &appkit, &swiftui, &catalyst);
-    info->kind = !info->arm64 ? HENGE_TL_INTEL : catalyst ? HENGE_TL_CATALYST : appkit ? HENGE_TL_APPKIT
+    int is_gui = catalyst || appkit || swiftui;
+    info->kind = !info->arm64 ? (info->x86_64 ? (is_gui ? HENGE_TL_INTEL : HENGE_TL_PROGRAM) : HENGE_TL_INTEL)
+               : catalyst ? HENGE_TL_CATALYST : appkit ? HENGE_TL_APPKIT
                : swiftui ? HENGE_TL_SWIFTUI : HENGE_TL_PROGRAM;
     return 0;
 }
@@ -2779,14 +2781,16 @@ int henge_tl_inspect_compat(const char *path, HengeTlCompatReport *out, char *er
         uint32_t n = swap ? OSSwapInt32(fh->nfat_arch) : fh->nfat_arch;
         if (n > 32) n = 32;
         const struct fat_arch *fa = (const void *)(fh + 1);
-        uint64_t arm64e_off = 0;
-        int found_arm64 = 0;
+        uint64_t arm64e_off = 0, x86_off = 0;
+        int found_arm64 = 0, found_x86 = 0;
         for (uint32_t i = 0; i < n && (const uint8_t *)(fa + i + 1) <= head + got; i++) {
             uint32_t cpu = swap ? OSSwapInt32(fa[i].cputype) : fa[i].cputype;
             uint32_t sub = swap ? OSSwapInt32(fa[i].cpusubtype) : fa[i].cpusubtype;
             uint32_t off = swap ? OSSwapInt32(fa[i].offset) : fa[i].offset;
-            if (cpu == CPU_TYPE_X86_64) out->has_x86_64 = 1;
-            else if (cpu == CPU_TYPE_ARM64) {
+            if (cpu == CPU_TYPE_X86_64) {
+                out->has_x86_64 = 1;
+                if (!found_x86) { x86_off = off; found_x86 = 1; }
+            } else if (cpu == CPU_TYPE_ARM64) {
                 if ((sub & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) {
                     out->has_arm64e = 1;
                     if (!arm64e_off) arm64e_off = off;
@@ -2797,6 +2801,7 @@ int henge_tl_inspect_compat(const char *path, HengeTlCompatReport *out, char *er
             }
         }
         if (!found_arm64 && out->has_arm64e) slice_off = arm64e_off;
+        else if (!found_arm64 && !out->has_arm64e && found_x86) slice_off = x86_off;
     } else if (magic == MH_MAGIC_64) {
         const struct mach_header_64 *mh = (const void *)head;
         if (mh->cputype == CPU_TYPE_X86_64) out->has_x86_64 = 1;
@@ -2806,10 +2811,11 @@ int henge_tl_inspect_compat(const char *path, HengeTlCompatReport *out, char *er
         }
     }
 
-    if (!out->has_arm64 && !out->has_arm64e) {
+    int intel_only = (!out->has_arm64 && !out->has_arm64e);
+    if (intel_only && !out->has_x86_64) {
         fclose(fp);
         out->score = 0;
-        snprintf(out->summary, sizeof out->summary, "Intel x86-64 only — no ARM64 slice available.");
+        snprintf(out->summary, sizeof out->summary, "Unsupported CPU architecture.");
         return 0;
     }
 
@@ -2863,12 +2869,18 @@ int henge_tl_inspect_compat(const char *path, HengeTlCompatReport *out, char *er
     free(cmds);
 
     /* Preflight API coverage: imports across the app's arm64 Mach-Os with no iOS library or shim behind them. */
-    CompatGaps gaps;
-    memset(&gaps, 0, sizeof gaps);
-    compat_scan_bundle(path, exe, &gaps);
-    compat_report_gaps(&gaps, out);
+    if (!intel_only) {
+        CompatGaps gaps;
+        memset(&gaps, 0, sizeof gaps);
+        compat_scan_bundle(path, exe, &gaps);
+        compat_report_gaps(&gaps, out);
+    }
 
-    if (out->missing_dylibs == 0 && !out->uses_appkit) {
+    if (intel_only) {
+        out->score = 1;
+        snprintf(out->summary, sizeof out->summary, "Experimental Intel x86_64 (%d iOS libs, %d shimmed, %d bundled)",
+                 out->ios_native_dylibs, out->shimmed_dylibs, out->bundled_dylibs);
+    } else if (out->missing_dylibs == 0 && !out->uses_appkit) {
         out->score = 3;
         snprintf(out->summary, sizeof out->summary, "Native ARM64 Ready (%d iOS libs, %d bundled%s)",
                  out->ios_native_dylibs, out->bundled_dylibs, out->has_arm64e && !out->has_arm64 ? ", arm64e PAC-stripped" : "");

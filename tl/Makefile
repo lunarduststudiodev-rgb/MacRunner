@@ -4,7 +4,7 @@ B = build
 CC = xcrun clang
 CFLAGS = -O2 -g -Wall -Wextra -Wno-unused-parameter -fblocks
 GUEST = -target arm64-apple-macos13
-LOADER = loader/tl_loader.c loader/tl_tlv.S loader/tl_bundle.m loader/tl_stubs.m
+LOADER = loader/tl_loader.c loader/tl_tlv.S loader/tl_bundle.m loader/tl_stubs.m loader/tl_x86.c loader/tl_x86_abi.S
 
 TESTS = $(B)/hello $(B)/hello-opcodes $(B)/fnd $(B)/fnd-opcodes $(B)/swifty $(B)/cxx $(B)/FW.app/Contents/MacOS/fwapp
 

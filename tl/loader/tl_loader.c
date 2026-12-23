@@ -1,5 +1,6 @@
 /* Henge's Mach-O loader for the Mac-app translation layer. See tl_loader.h. */
 #include "tl_loader.h"
+#include "tl_x86.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -69,6 +70,7 @@ struct TlImage {
     uint64_t entryoff;
     int has_main;
     int is_arm64e;
+    int is_x86_64;
     int initialized, visiting;
     pthread_key_t tlv_key;
     uint64_t tlv_start, tlv_size, tlv_init_size; /* vmaddrs */
@@ -291,6 +293,24 @@ static uint64_t missing_stub(const char *name) {
     return (uint64_t)p;
 }
 
+/* Native arm64 -> x86_64 callback trampoline in the prewarmed RX region:
+   ldr x16, [pc + 16] (guest_rip); ldr x17, [pc + 20] (dispatch_fn); br x17; nop. */
+static void *x86_alloc_trampoline(uint64_t guest_rip, void *dispatch_fn) {
+    uint32_t *p = stub_alloc(32);
+    if (!p) return NULL;
+    uint32_t code[8];
+    code[0] = 0x58000000u | (4u << 5) | 16; /* ldr x16, [pc + 16] -> code[4..5] */
+    code[1] = 0x58000000u | (5u << 5) | 17; /* ldr x17, [pc + 20] -> code[6..7] */
+    code[2] = 0xd61f0220u;                  /* br x17 */
+    code[3] = 0xd503201fu;                  /* nop */
+    uint64_t disp = (uint64_t)(uintptr_t)dispatch_fn;
+    memcpy(&code[4], &guest_rip, 8);
+    memcpy(&code[6], &disp, 8);
+    code_write(p, code, sizeof code);
+    code_finish(p, sizeof code);
+    return (void *)p;
+}
+
 /* ---- reading the file ---- */
 
 static uint64_t read_uleb(const uint8_t **pp, const uint8_t *end) {
@@ -326,13 +346,14 @@ static int64_t read_sleb(const uint8_t **pp, const uint8_t *end) {
 static int pick_slice(TlImage *im, char *err, size_t errlen) {
     const uint8_t *m = im->map;
     uint32_t magic = *(const uint32_t *)m;
+    TlImage *ns_main = main_of(im->ns);
+    int prefer_x86 = (ns_main && ns_main->is_x86_64);
     if (magic == FAT_CIGAM || magic == FAT_MAGIC || magic == FAT_CIGAM_64 || magic == FAT_MAGIC_64) {
         int swap = magic == FAT_CIGAM || magic == FAT_CIGAM_64, wide = magic == FAT_CIGAM_64 || magic == FAT_MAGIC_64;
         const struct fat_header *fh = (const void *)m;
         uint32_t n = swap ? OSSwapInt32(fh->nfat_arch) : fh->nfat_arch;
-        int saw_x86 = 0;
-        const uint8_t *arm64e_slice = NULL;
-        size_t arm64e_len = 0;
+        const uint8_t *arm64_slice = NULL, *arm64e_slice = NULL, *x86_slice = NULL;
+        size_t arm64_len = 0, arm64e_len = 0, x86_len = 0;
         for (uint32_t i = 0; i < n; i++) {
             uint32_t cpu, sub;
             uint64_t off, size;
@@ -349,26 +370,37 @@ static int pick_slice(TlImage *im, char *err, size_t errlen) {
                 off = swap ? OSSwapInt32(a->offset) : a->offset;
                 size = swap ? OSSwapInt32(a->size) : a->size;
             }
-            if (cpu == CPU_TYPE_X86_64) saw_x86 = 1;
-            if (cpu != CPU_TYPE_ARM64) continue;
-            if (off + size > im->maplen) break;
-            /* Plain arm64 is subtype 0 or 1; 2 (and newer values, 12 on macOS 27) are arm64e with pointer authentication. */
-            if ((sub & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) {
-                if (!arm64e_slice) { arm64e_slice = m + off; arm64e_len = size; }
-                continue;
+            if (off + size > im->maplen) continue;
+            if (cpu == CPU_TYPE_X86_64 && !x86_slice) {
+                x86_slice = m + off;
+                x86_len = size;
+            } else if (cpu == CPU_TYPE_ARM64) {
+                /* Plain arm64 is subtype 0 or 1; 2 (and newer values, 12 on macOS 27) are arm64e with pointer authentication. */
+                if ((sub & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) {
+                    if (!arm64e_slice) { arm64e_slice = m + off; arm64e_len = size; }
+                } else if (!arm64_slice) {
+                    arm64_slice = m + off;
+                    arm64_len = size;
+                }
             }
-            im->slice = m + off;
-            im->slicelen = size;
-            im->is_arm64e = 0;
+        }
+        if (prefer_x86 && x86_slice) {
+            im->slice = x86_slice; im->slicelen = x86_len; im->is_arm64e = 0; im->is_x86_64 = 1;
+            return 0;
+        }
+        if (arm64_slice) {
+            im->slice = arm64_slice; im->slicelen = arm64_len; im->is_arm64e = 0; im->is_x86_64 = 0;
             return 0;
         }
         if (arm64e_slice) {
-            im->slice = arm64e_slice;
-            im->slicelen = arm64e_len;
-            im->is_arm64e = 1;
+            im->slice = arm64e_slice; im->slicelen = arm64e_len; im->is_arm64e = 1; im->is_x86_64 = 0;
             return 0;
         }
-        set_err(err, errlen, "%s has no arm64 code%s", im->path, saw_x86 ? " (Intel only)" : "");
+        if (x86_slice) {
+            im->slice = x86_slice; im->slicelen = x86_len; im->is_arm64e = 0; im->is_x86_64 = 1;
+            return 0;
+        }
+        set_err(err, errlen, "%s has no arm64 or x86_64 code", im->path);
         return -1;
     }
     if (magic != MH_MAGIC_64) {
@@ -376,12 +408,19 @@ static int pick_slice(TlImage *im, char *err, size_t errlen) {
         return -1;
     }
     const struct mach_header_64 *mh = (const void *)m;
+    if (mh->cputype == CPU_TYPE_X86_64) {
+        im->is_arm64e = 0;
+        im->is_x86_64 = 1;
+        im->slice = m;
+        im->slicelen = im->maplen;
+        return 0;
+    }
     if (mh->cputype != CPU_TYPE_ARM64) {
-        set_err(err, errlen, "%s is %s, not arm64", im->path,
-                mh->cputype == CPU_TYPE_X86_64 ? "Intel" : "another CPU's code");
+        set_err(err, errlen, "%s is unsupported CPU type %#x", im->path, mh->cputype);
         return -1;
     }
     im->is_arm64e = ((mh->cpusubtype & ~CPU_SUBTYPE_MASK) > CPU_SUBTYPE_ARM64_V8) ? 1 : 0;
+    im->is_x86_64 = 0;
     im->slice = m;
     im->slicelen = im->maplen;
     return 0;
@@ -400,7 +439,9 @@ static int parse(TlImage *im, char *err, size_t errlen) {
         set_err(err, errlen, "%s: unsupported Mach-O type %u", im->path, im->fmh->filetype);
         return -1;
     }
+    uint64_t page_align = im->is_x86_64 ? 0x1000ull : TL_PAGE;
     uint64_t lo = UINT64_MAX, hi = 0;
+    uint64_t unixthread_rip = 0;
     FOR_EACH_CMD(im, lc) {
         switch (lc->cmd) {
         case LC_SEGMENT_64: {
@@ -411,8 +452,8 @@ static int parse(TlImage *im, char *err, size_t errlen) {
             memcpy(g->name, s->segname, 16);
             g->vmaddr = s->vmaddr, g->vmsize = s->vmsize, g->fileoff = s->fileoff, g->filesize = s->filesize;
             g->prot = s->initprot;
-            if ((s->vmaddr & (TL_PAGE - 1)) && s->vmsize) {
-                set_err(err, errlen, "%s: segment %s is not 16 KB aligned", im->path, g->name);
+            if ((s->vmaddr & (page_align - 1)) && s->vmsize) {
+                set_err(err, errlen, "%s: segment %s is not aligned", im->path, g->name);
                 return -1;
             }
             if (s->vmsize && s->vmaddr < lo) lo = s->vmaddr;
@@ -450,6 +491,16 @@ static int parse(TlImage *im, char *err, size_t errlen) {
             im->entryoff = e->entryoff, im->has_main = 1;
             break;
         }
+        case LC_UNIXTHREAD: {
+            /* Legacy x86_64 Mach-O entry point: x86_THREAD_STATE64 (flavor=4, rip at uint64 index 16 = offset 128). */
+            if (im->is_x86_64 && lc->cmdsize >= 16 + 136) {
+                const uint32_t *hdr = (const uint32_t *)((const uint8_t *)lc + 8);
+                if (hdr[0] == 4 /* x86_THREAD_STATE64 */) {
+                    memcpy(&unixthread_rip, (const uint8_t *)lc + 16 + 128, 8);
+                }
+            }
+            break;
+        }
         case LC_ENCRYPTION_INFO_64: {
             const struct encryption_info_command_64 *e = (const void *)lc;
             if (e->cryptid) { set_err(err, errlen, "%s is encrypted (App Store FairPlay)", im->path); return -1; }
@@ -459,6 +510,10 @@ static int parse(TlImage *im, char *err, size_t errlen) {
         }
     }
     if (!im->nsegs || lo == UINT64_MAX) { set_err(err, errlen, "%s has no segments", im->path); return -1; }
+    if (!im->has_main && unixthread_rip >= lo && unixthread_rip < hi) {
+        im->entryoff = unixthread_rip - lo;
+        im->has_main = 1;
+    }
     im->vmmin = lo;
     im->vmsize = (hi - lo + TL_PAGE - 1) & ~(TL_PAGE - 1);
     return 0;
@@ -640,7 +695,28 @@ static int map_segments_aliased(TlImage *im, char *err, size_t errlen) {
     return 0;
 }
 
+static int map_segments_x86(TlImage *im, char *err, size_t errlen) {
+    uint8_t *base = mmap(NULL, im->vmsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base == MAP_FAILED) { set_err(err, errlen, "%s: no address space (%s)", im->path, strerror(errno)); return -1; }
+    im->base = base;
+    im->slide = (int64_t)((uint64_t)base - im->vmmin);
+    for (int i = 0; i < im->nsegs; i++) {
+        TlSeg *g = &im->segs[i];
+        if (!g->vmsize) continue;
+        uint8_t *dst = (uint8_t *)(g->vmaddr + im->slide);
+        uint64_t copy = g->filesize < g->vmsize ? g->filesize : g->vmsize;
+        if (g->fileoff + copy > im->slicelen) { set_err(err, errlen, "%s: segment %s is cut short", im->path, g->name); return -1; }
+        memcpy(dst, im->slice + g->fileoff, copy);
+        if (g->prot & VM_PROT_EXECUTE) {
+            tl_x86_register_code_range((uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)(dst + g->vmsize));
+        }
+    }
+    tl_log("%s: mapped x86_64 image at %p (%#llx bytes)", im->path, im->base, (unsigned long long)im->vmsize);
+    return 0;
+}
+
 static int map_segments(TlImage *im, char *err, size_t errlen) {
+    if (im->is_x86_64) return map_segments_x86(im, err, errlen);
     if (g_code_alias < 0 && getenv("TL_CODE_ALIAS")) g_code_alias = alias_works() ? 1 : 0;
     if (g_data_inplace < 0 && getenv("TL_DATA_INPLACE")) g_data_inplace = inplace_works() ? 1 : 0;
     if (g_code_alias == 1) return map_segments_aliased(im, err, errlen);
@@ -2315,16 +2391,27 @@ static int is_arm64e_ptr_fmt(uint16_t fmt) {
 static uint8_t *called_imports(TlImage *im, const struct dyld_chained_fixups_header *h, const uint8_t *data) {
     uint64_t size = 0;
     uint8_t *stubs = find_section(im, "__TEXT", "__stubs", &size);
-    if (!stubs || size < 12) return NULL;
-    size_t n = size / 12, m = 0;
+    if (!stubs || size < (im->is_x86_64 ? 6 : 12)) return NULL;
+    size_t n = im->is_x86_64 ? (size / 6) : (size / 12), m = 0;
     uint64_t *slots = malloc(n * sizeof *slots);
-    for (size_t k = 0; k < n; k++) {
-        const uint32_t *w = (const uint32_t *)(stubs + 12 * k);
-        if ((w[0] & 0x9F00001Fu) != 0x90000010u || (w[1] & 0xFFC003FFu) != 0xF9400210u) continue;
-        int64_t imm = (int64_t)((((w[0] >> 5) & 0x7FFFF) << 2) | ((w[0] >> 29) & 3));
-        if (imm & (1 << 20)) imm -= 1 << 21;
-        uint64_t page = ((uint64_t)(stubs + 12 * k) & ~0xFFFull) + (uint64_t)(imm << 12);
-        slots[m++] = page + ((w[1] >> 10) & 0xFFF) * 8;
+    if (im->is_x86_64) {
+        for (size_t k = 0; k < n; k++) {
+            const uint8_t *s = stubs + 6 * k;
+            if (s[0] == 0xFF && s[1] == 0x25) {
+                int32_t disp;
+                memcpy(&disp, s + 2, 4);
+                slots[m++] = (uint64_t)(uintptr_t)(s + 6) + (int64_t)disp;
+            }
+        }
+    } else {
+        for (size_t k = 0; k < n; k++) {
+            const uint32_t *w = (const uint32_t *)(stubs + 12 * k);
+            if ((w[0] & 0x9F00001Fu) != 0x90000010u || (w[1] & 0xFFC003FFu) != 0xF9400210u) continue;
+            int64_t imm = (int64_t)((((w[0] >> 5) & 0x7FFFF) << 2) | ((w[0] >> 29) & 3));
+            if (imm & (1 << 20)) imm -= 1 << 21;
+            uint64_t page = ((uint64_t)(stubs + 12 * k) & ~0xFFFull) + (uint64_t)(imm << 12);
+            slots[m++] = page + ((w[1] >> 10) & 0xFFF) * 8;
+        }
     }
     if (!m) { free(slots); return NULL; }
     qsort(slots, m, sizeof *slots, cmp_u64);
@@ -2707,6 +2794,12 @@ void *tl_tlv_instantiate(TlvDesc *d) {
     return mem;
 }
 
+static void *tl_tlv_get_addr_x86(TlvDesc *d) {
+    uint8_t *blk = pthread_getspecific((pthread_key_t)d->key);
+    if (!blk) blk = tl_tlv_instantiate(d);
+    return blk + d->offset;
+}
+
 static int setup_tlv(TlImage *im, char *err, size_t errlen) {
     __block uint64_t lo = UINT64_MAX, hi = 0, init_hi = 0;
     __block TlvDesc *descs = NULL;
@@ -2729,7 +2822,7 @@ static int setup_tlv(TlImage *im, char *err, size_t errlen) {
     if (g_ntlv == (int)(sizeof g_tlv_images / sizeof *g_tlv_images)) { set_err(err, errlen, "too many images with thread-local variables"); return -1; }
     g_tlv_images[g_ntlv++] = im;
     for (uint64_t i = 0; i < ndescs; i++) {
-        descs[i].thunk = (void *)&tl_tlv_get_addr;
+        descs[i].thunk = im->is_x86_64 ? (void *)&tl_tlv_get_addr_x86 : (void *)&tl_tlv_get_addr;
         descs[i].key = im->tlv_key;
     }
     return 0;
@@ -2790,6 +2883,79 @@ static int has_objc(TlImage *im) {
     return find_section(im, "__DATA", "__objc_imageinfo", NULL) || find_section(im, "__DATA_CONST", "__objc_imageinfo", NULL);
 }
 
+/* Wrap Objective-C method IMP pointers in an x86_64 image with native arm64->x86_64 trampolines so
+   libobjc on arm64 can register and invoke x86_64 classes and categories cleanly. */
+static uint64_t wrap_x86_method_list(uint64_t list_ptr) {
+    if (!list_ptr) return 0;
+    uint32_t *hdr = (uint32_t *)(uintptr_t)list_ptr;
+    uint32_t entsize_flags = hdr[0];
+    uint32_t count = hdr[1];
+    if (!count || count > 65536) return list_ptr;
+    if ((entsize_flags & 0x80000000u) == 0) {
+        /* Classic big method_list_t: { uint64_t name; uint64_t types; uint64_t imp; } */
+        uint32_t stride = entsize_flags & 0xFFFFu;
+        if (stride < 24) return list_ptr;
+        uint8_t *entry = (uint8_t *)(uintptr_t)(list_ptr + 8);
+        for (uint32_t i = 0; i < count; i++, entry += stride) {
+            uint64_t imp = 0;
+            memcpy(&imp, entry + 16, 8);
+            if (tl_x86_is_guest_code(imp)) {
+                uint64_t tr = (uint64_t)(uintptr_t)tl_x86_wrap_callback(imp);
+                memcpy(entry + 16, &tr, 8);
+            }
+        }
+        return list_ptr;
+    }
+    /* Relative (small) method_list_t: convert to a classic 24-byte-entry list with wrapped IMPs. */
+    uint8_t *copy = calloc(1, 8 + (size_t)count * 24);
+    if (!copy) return list_ptr;
+    uint32_t *chdr = (uint32_t *)copy;
+    chdr[0] = 24;
+    chdr[1] = count;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)(list_ptr + 8);
+    uint8_t *dst = copy + 8;
+    for (uint32_t i = 0; i < count; i++, src += 12, dst += 24) {
+        int32_t o_name, o_types, o_imp;
+        memcpy(&o_name, src, 4);
+        memcpy(&o_types, src + 4, 4);
+        memcpy(&o_imp, src + 8, 4);
+        uint64_t p_name_slot = (uint64_t)(uintptr_t)(src) + (int64_t)o_name;
+        uint64_t sel_ptr = 0;
+        memcpy(&sel_ptr, (const void *)(uintptr_t)p_name_slot, 8);
+        uint64_t p_types = (uint64_t)(uintptr_t)(src + 4) + (int64_t)o_types;
+        uint64_t p_imp = (uint64_t)(uintptr_t)(src + 8) + (int64_t)o_imp;
+        if (tl_x86_is_guest_code(p_imp)) p_imp = (uint64_t)(uintptr_t)tl_x86_wrap_callback(p_imp);
+        memcpy(dst, &sel_ptr, 8);
+        memcpy(dst + 8, &p_types, 8);
+        memcpy(dst + 16, &p_imp, 8);
+    }
+    return (uint64_t)(uintptr_t)copy;
+}
+
+static void wrap_x86_objc_methods(TlImage *im) {
+    if (!im->is_x86_64 || !has_objc(im)) return;
+    static const char *const segs[] = {"__DATA_CONST", "__DATA"};
+    for (int g = 0; g < 2; g++) {
+        uint64_t size = 0;
+        uint8_t *clslist = find_section(im, segs[g], "__objc_classlist", &size);
+        for (uint64_t off = 0; clslist && off + 8 <= size; off += 8) {
+            uint64_t *cls = *(uint64_t **)(clslist + off);
+            for (int meta = 0; meta < 2 && cls; meta++) {
+                uint64_t *ro = (uint64_t *)(uintptr_t)(cls[4] & ~7ULL);
+                if (ro && ro[4]) ro[4] = wrap_x86_method_list(ro[4]);
+                cls = (meta == 0 && cls[0]) ? (uint64_t *)(uintptr_t)cls[0] : NULL;
+            }
+        }
+        uint8_t *catlist = find_section(im, segs[g], "__objc_catlist", &size);
+        for (uint64_t off = 0; catlist && off + 8 <= size; off += 8) {
+            uint64_t *cat = *(uint64_t **)(catlist + off);
+            if (!cat) continue;
+            if (cat[2]) cat[2] = wrap_x86_method_list(cat[2]);
+            if (cat[3]) cat[3] = wrap_x86_method_list(cat[3]);
+        }
+    }
+}
+
 typedef struct ProgramVars {
     const void *mh;
     int *NXArgcPtr;
@@ -2824,13 +2990,22 @@ static void run_initializers(TlImage *im) {
         uint32_t type = sect->flags & SECTION_TYPE;
         typedef void (*Init)(int, const char **, const char **, const char **, const ProgramVars *);
         if (type == S_MOD_INIT_FUNC_POINTERS) {
-            Init *fns = (Init *)addr;
-            for (uint64_t k = 0; k < sect->size / 8; k++)
-                fns[k](*vars.NXArgcPtr, *vars.NXArgvPtr, *vars.environPtr, apple, &vars);
+            uint64_t *fns = (uint64_t *)addr;
+            for (uint64_t k = 0; k < sect->size / 8; k++) {
+                if (im->is_x86_64)
+                    tl_x86_call_init(fns[k], *vars.NXArgcPtr, *vars.NXArgvPtr, *vars.environPtr, apple, &vars);
+                else
+                    ((Init)(uintptr_t)fns[k])(*vars.NXArgcPtr, *vars.NXArgvPtr, *vars.environPtr, apple, &vars);
+            }
         } else if (type == S_INIT_FUNC_OFFSETS) {
             uint32_t *offs = (uint32_t *)addr;
-            for (uint64_t k = 0; k < sect->size / 4; k++)
-                ((Init)(im->base + offs[k]))(*vars.NXArgcPtr, *vars.NXArgvPtr, *vars.environPtr, apple, &vars);
+            for (uint64_t k = 0; k < sect->size / 4; k++) {
+                uint64_t fn = (uint64_t)(uintptr_t)(im->base + offs[k]);
+                if (im->is_x86_64)
+                    tl_x86_call_init(fn, *vars.NXArgcPtr, *vars.NXArgvPtr, *vars.environPtr, apple, &vars);
+                else
+                    ((Init)(uintptr_t)fn)(*vars.NXArgcPtr, *vars.NXArgvPtr, *vars.environPtr, apple, &vars);
+            }
         }
     });
 }
@@ -2917,6 +3092,7 @@ static void keep_own_categories(TlImage *im) {
 /* Loads path and what it links; fixes up, registers and initializes whatever was new. Takes g_lock itself. */
 static TlImage *load_and_link(const char *path, int ns, char *err, size_t errlen) {
     pthread_mutex_lock(&g_lock);
+    tl_x86_set_trampoline_allocator(x86_alloc_trampoline);
     g_npending = 0;
     g_loading_ns = ns;
     char real[PATH_MAX];
@@ -2934,13 +3110,17 @@ static TlImage *load_and_link(const char *path, int ns, char *err, size_t errlen
         if (fixup(batch[i], err, errlen) || setup_tlv(batch[i], err, errlen)) { pthread_mutex_unlock(&g_lock); return NULL; }
     register_unwinder();
     for (int i = 0; i < n; i++) {
+        if (batch[i]->is_x86_64) continue;
         chromium_fixups(batch[i]);
         node_platform_fixups(batch[i]);
         cyberpunk_fixups(batch[i]);
     }
     if (g_host->image_linked)
         for (int i = 0; i < n; i++) g_host->image_linked(batch[i]);
-    for (int i = 0; i < n; i++) register_swift(batch[i]);
+    for (int i = 0; i < n; i++) {
+        if (!batch[i]->is_x86_64) register_swift(batch[i]);
+        else wrap_x86_objc_methods(batch[i]);
+    }
     for (int i = 0; i < n; i++)
         if (batch[i]->ns) keep_own_categories(batch[i]);
     const struct mach_header *mhs[512];
@@ -2990,6 +3170,9 @@ int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
     char *exe_path = NULL;
     if (asprintf(&exe_path, "executable_path=%s", exe->path) > 0) v[argc + ne + 2] = exe_path;
     if (exe->ns == 0 && !g_main_argv) g_main_argc = argc, g_main_argv = (char **)v; /* _NSGetArgv's answer */
+    if (exe->is_x86_64) {
+        return tl_x86_run_main((uint64_t)(uintptr_t)(exe->base + exe->entryoff), argc, v, v + argc + 1, v + argc + ne + 2);
+    }
     int (*entry)(int, const char **, const char **, const char **) = (void *)(exe->base + exe->entryoff);
     return entry(argc, v, v + argc + 1, v + argc + ne + 2);
 }

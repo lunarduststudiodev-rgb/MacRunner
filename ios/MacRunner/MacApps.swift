@@ -35,14 +35,14 @@ struct MacApp: Identifiable, Hashable {
     }
 
     var canRun: Bool { kind == Int32(HENGE_TL_PROGRAM.rawValue) }
-    /// Any arm64 GUI app (AppKit, SwiftUI, Catalyst) can be launched experimentally through the translation layer.
-    var canOpenWindowed: Bool { arm64 && !canRun }
+    /// Any arm64 or x86_64 GUI app (AppKit, SwiftUI, Catalyst, Intel) can be launched experimentally through the translation layer.
+    var canOpenWindowed: Bool { (arm64 || intel) && !canRun }
 
     var verdict: (title: String, detail: String) {
         switch UInt32(kind) {
         case HENGE_TL_PROGRAM.rawValue:
             return ("Run Without macOS (Experimental)",
-                    "Headless command-line tool: iDream can load and run it directly without booting a virtual machine.")
+                    "Headless command-line tool: MacRunner loads and runs it directly (native arm64 or translated x86_64) without booting a virtual machine.")
         case HENGE_TL_SWIFTUI.rawValue:
             return ("Experimental: SwiftUI App",
                     "MacRunner bridges macOS SwiftUI scenes and hosting views natively onto iOS; macOS-only modifiers fall back safely.")
@@ -51,10 +51,10 @@ struct MacApp: Identifiable, Hashable {
                     "Standalone window translation is still in development. Open it inside a virtual Mac instead.")
         case HENGE_TL_APPKIT.rawValue:
             return ("Experimental: AppKit Windowed App",
-                    "iDream emulates AppKit to render windows, primarily tested with Chromium / Electron / CEF browsers and tools; other apps may exit early.")
+                    "MacRunner emulates AppKit to render windows natively on iOS.")
         default:
-            return ("Intel (x86_64) Only",
-                    "Missing native Apple Silicon (arm64) code. Run it inside a virtual Mac using Rosetta.")
+            return ("Experimental: Intel (x86_64) App",
+                    "Intel x86_64 binary: MacRunner translates x86_64 instructions in-process and bridges calls to native Apple Silicon frameworks.")
         }
     }
 
