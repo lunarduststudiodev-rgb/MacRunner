@@ -1187,11 +1187,7 @@ static id hk_ms_newFuncDesc(id self, SEL c, MTLFunctionDescriptor *desc, NSError
     return f;
 }
 
-static void hk_ms_watch_library(id lib) {
-    static Class watched;
-    if (!lib || watched) return;
-    Class L = object_getClass(lib);
-    watched = L;
+static void hk_ms_watch_library_class(Class L) {
     Method m = class_getInstanceMethod(L, NSSelectorFromString(@"newFunctionWithName:"));
     if (m && !g_hk_oFuncName) {
         g_hk_oFuncName = (HKNewFuncNameFn)method_getImplementation(m);
@@ -1208,6 +1204,13 @@ static void hk_ms_watch_library(id lib) {
         g_hk_oFuncDesc = (HKNewFuncDescFn)method_getImplementation(md);
         method_setImplementation(md, (IMP)hk_ms_newFuncDesc);
     }
+}
+
+/* Compiles finish on several threads at once; a second install would save our own hook as the original and recurse. */
+static void hk_ms_watch_library(id lib) {
+    if (!lib) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ hk_ms_watch_library_class(object_getClass(lib)); });
 }
 
 static void hk_ms_report_library(const char *what, id lib, NSError *err, NSString *detail) {
@@ -1229,6 +1232,27 @@ static MTLCompileOptions *hk_ms_fixCompileOptions(MTLCompileOptions *o, MTLLangu
     MTLCompileOptions *opts = [o copy];
     opts.languageVersion = minVer;
     return opts;
+}
+
+static void hk_ms_log_msl_bump(MTLCompileOptions *o, MTLCompileOptions *opts) {
+    if (!o || !opts || o.languageVersion == opts.languageVersion) return;
+    static _Atomic int bumped;
+    if (atomic_fetch_add(&bumped, 1) < 5)
+        fprintf(stderr, "[HKMetal] raised shader MSL version 0x%lx -> 0x%lx for iPadOS SIMD compat\n",
+                (unsigned long)o.languageVersion, (unsigned long)opts.languageVersion);
+}
+
+/* Options for a second attempt at MSL 3.1 after a failed compile, or nil when a retry would change nothing. */
+static MTLCompileOptions *hk_ms_retryCompileOptions(MTLCompileOptions *opts) {
+    MTLCompileOptions *r = hk_ms_fixCompileOptions(opts, MTLLanguageVersion3_1);
+    return r == opts ? nil : r;
+}
+
+/* The retry's error is only logged: the caller gets the first attempt's, which is about the version it asked for. */
+static void hk_ms_report_retry(const char *what, id lib, NSError *err, MTLCompileOptions *opts, NSUInteger len) {
+    fprintf(stderr, "[HKMetal] %s retry msl=0x%lx %s (%lu chars)%s%s\n", what,
+            (unsigned long)opts.languageVersion, lib ? "OK" : "FAILED", (unsigned long)len,
+            !lib && err ? " -- " : "", !lib && err ? (err.localizedDescription.UTF8String ?: "") : "");
 }
 
 static id hk_ms_defaultLib(id self, SEL c) NS_RETURNS_RETAINED;
@@ -1254,26 +1278,15 @@ static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, N
     @autoreleasepool {
         MTLCompileOptions *opts = hk_ms_fixCompileOptions(o, MTLLanguageVersion2_4);
         NSError * __autoreleasing callErr = nil;
-        if (o && opts && o.languageVersion != opts.languageVersion) {
-            static _Atomic int bumped;
-            if (atomic_fetch_add(&bumped, 1) < 5)
-                fprintf(stderr, "[HKMetal] raised shader MSL version 0x%lx -> 0x%lx for iPadOS SIMD compat\n",
-                        (unsigned long)o.languageVersion, (unsigned long)opts.languageVersion);
-        }
+        hk_ms_log_msl_bump(o, opts);
         fprintf(stderr, "[HKMetal] compile source begin (%lu chars)\n", (unsigned long)src.length);
         r = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, opts, &callErr) : nil;
-        if (!r && opts && opts.languageVersion != 0 && opts.languageVersion < MTLLanguageVersion3_1) {
-            MTLCompileOptions *opts31 = hk_ms_fixCompileOptions(opts, MTLLanguageVersion3_1);
+        MTLCompileOptions *retry = r ? nil : hk_ms_retryCompileOptions(opts);
+        if (retry && g_hk_oLibSource) {
             NSError * __autoreleasing retryErr = nil;
-            id r31 = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, opts31, &retryErr) : nil;
-            if (r31) {
-                fprintf(stderr, "[HKMetal] newLibraryWithSource retry msl=0x%lx OK (%lu chars)\n",
-                        (unsigned long)opts31.languageVersion, (unsigned long)src.length);
-                r = r31;
-                callErr = retryErr;
-            } else if (retryErr) {
-                callErr = retryErr;
-            }
+            r = g_hk_oLibSource(self, c, src, retry, &retryErr);
+            hk_ms_report_retry("newLibraryWithSource", r, retryErr, retry, src.length);
+            if (r) callErr = retryErr;
         }
         savedErr = callErr;
         hk_ms_report_library("newLibraryWithSource", r, r ? nil : savedErr,
@@ -1284,12 +1297,33 @@ static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, N
     return r;
 }
 static void hk_ms_libSourceAsync(id self, SEL c, NSString *src, MTLCompileOptions *o, MTLNewLibraryCompletionHandler handler) {
-    MTLCompileOptions *opts = hk_ms_fixCompileOptions(o, MTLLanguageVersion2_4);
-    if (g_hk_oLibSourceAsync) {
-        g_hk_oLibSourceAsync(self, c, src, opts, handler);
-    } else if (handler) {
-        handler(nil, nil);
+    if (!g_hk_oLibSourceAsync) {
+        if (handler) handler(nil, nil);
+        return;
     }
+    if (!handler) {
+        g_hk_oLibSourceAsync(self, c, src, o, handler);
+        return;
+    }
+    static const char *what = "newLibraryWithSource(async)";
+    MTLCompileOptions *opts = hk_ms_fixCompileOptions(o, MTLLanguageVersion2_4);
+    hk_ms_log_msl_bump(o, opts);
+    /* The caller may change its source or options once this returns, before the retry reads them. */
+    NSString *text = [src copy];
+    MTLCompileOptions *retry = hk_ms_retryCompileOptions(opts);
+    NSString *detail = [NSString stringWithFormat:@"(%lu chars)", (unsigned long)text.length];
+    g_hk_oLibSourceAsync(self, c, text, opts, ^(id<MTLLibrary> lib, NSError *err) {
+        if (lib || !retry) {
+            hk_ms_report_library(what, lib, lib ? nil : err, detail);
+            handler(lib, err);
+            return;
+        }
+        g_hk_oLibSourceAsync(self, c, text, retry, ^(id<MTLLibrary> lib2, NSError *err2) {
+            hk_ms_report_retry(what, lib2, err2, retry, text.length);
+            hk_ms_report_library(what, lib2, lib2 ? nil : err, detail);
+            handler(lib2, lib2 ? err2 : err);
+        });
+    });
 }
 static int hk_ms_guest_caller(void *ra) { return tl_image_containing(ra) != NULL; }
 
