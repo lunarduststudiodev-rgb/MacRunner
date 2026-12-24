@@ -28,6 +28,9 @@ static void hk_install_mac_metal_compat(void);
 #include <pthread.h>
 #include <spawn.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 /* Frames presented by guest apps (Metal drawables and OpenGL flushes); read by the in-app FPS overlay. */
 static _Atomic uint64_t g_hk_frame_count;
@@ -2350,7 +2353,6 @@ static NSArray<NSDictionary *> *hk_copy_linked_folders_snapshot(void) {
 
 #if TARGET_OS_IPHONE
 static char kHKVolumeMetaKey;
-static IMP g_hk_orig_mounted_volumes;
 static IMP g_hk_orig_url_resource_values;
 static IMP g_hk_orig_url_get_resource_value;
 

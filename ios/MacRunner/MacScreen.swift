@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import GameController
+import UniformTypeIdentifiers
 import Darwin
 import os
 
