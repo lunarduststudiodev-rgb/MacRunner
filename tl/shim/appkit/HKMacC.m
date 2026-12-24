@@ -1240,11 +1240,11 @@ static MTLCompileOptions *hk_ms_fixCompileOptions(MTLCompileOptions *o, MTLLangu
 static NSString *hk_ms_fixSource(NSString *src, MTLCompileOptions *o) {
     if (!src || !o || o.languageVersion == 0 || o.languageVersion >= MTLLanguageVersion2_3) return src;
     if ([src rangeOfString:@"ray_data"].location == NSNotFound) return src;
-    NSString *fixed = [src stringByReplacingOccurrencesOfString:@"(?<![A-Za-z0-9_])ray_data(?![A-Za-z0-9_])"
-                                                     withString:@"ray_dat_"
-                                                        options:NSRegularExpressionSearch
-                                                          range:NSMakeRange(0, src.length)];
-    if ([fixed isEqualToString:src]) return src;
+    NSRegularExpression *word = [NSRegularExpression regularExpressionWithPattern:@"(?<![A-Za-z0-9_])ray_data(?![A-Za-z0-9_])"
+                                                                          options:0 error:NULL];
+    NSRange all = NSMakeRange(0, src.length);
+    if (![word numberOfMatchesInString:src options:0 range:all]) return src;
+    NSString *fixed = [word stringByReplacingMatchesInString:src options:0 range:all withTemplate:@"ray_dat_"];
     fprintf(stderr, "[HKMetal] renamed \"ray_data\" (a keyword since MSL 2.3) in shader source (%lu chars)\n",
             (unsigned long)src.length);
     return fixed;
