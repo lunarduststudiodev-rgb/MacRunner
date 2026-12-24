@@ -36,11 +36,25 @@ The Mac version of Hades II in game, with MacRunner's frame counter showing 54 F
 - **Launch profile for each app**: memory, CPU cores, Retina 2× rendering, launch arguments and environment variables.
 - **Separate home folders**: keep each app's data and preferences apart.
 - **iPad folders in Mac apps**: link folders from On My iPad, iCloud Drive or a USB drive so apps can open and save there.
-- **Touch, trackpad, mouse and keyboard**: on-screen controls plus hardware input, Apple Pencil and game controllers.
+- **Apple Pencil**: works as a pressure-sensitive pen in Mac apps. See [Apple Pencil](#apple-pencil).
+- **Touch, trackpad, mouse and keyboard**: on-screen controls plus hardware input and game controllers.
 - **Install to an external drive**: keep large apps off internal storage.
 - **Built-in JIT setup**: pairing and activation on the iPad itself with StikJIT, or through StikDebug.
 - **Live status**: optional overlay with frame rate, memory use and temperature.
 - **Diagnostics**: share or copy the runtime log from Settings.
+
+### Apple Pencil
+
+MacRunner presents Apple Pencil to Mac apps as a graphics tablet pen, so apps with tablet support can use it for drawing, sculpting and painting.
+
+| Pencil input | What the Mac app receives |
+| --- | --- |
+| Pressure and tilt | Pen pressure and tilt |
+| Hover | Pointer movement before the tip touches the screen |
+| Barrel roll | Pen rotation |
+| Double-tap or squeeze | Switches between pen and eraser, or right-clicks, depending on your Apple Pencil settings |
+
+Hover, double-tap, squeeze and barrel roll need an iPad and Apple Pencil that support them. The Mac app decides which of these inputs it uses.
 
 ## Getting started
 
@@ -97,6 +111,10 @@ These results come from one M1 iPad Pro running iPadOS 27. They are observations
 | --- | --- |
 | Blender 5.3.1 | Runs, including the EEVEE viewport |
 | Hades II | Runs; 60 FPS on the title screen and 54 FPS in the scene shown above |
+| GridCraft by ArtCraft | Runs |
+| WordCraft by ArtCraft | Runs |
+| PDFCraft by ArtCraft | Runs |
+| DBX database manager | Runs |
 
 Being listed in the store does not mean an app has been fully tested.
 
