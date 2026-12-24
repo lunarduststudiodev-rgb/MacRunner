@@ -85,6 +85,15 @@ static BOOL is_branded_chrome(NSString *app) {
     return [[NSFileManager defaultManager] fileExistsAtPath:fw];
 }
 
+/* Whether a framework in the app's Contents/Frameworks is Chromium. Browsers ship "<Name> Framework.framework" with
+   Chromium's helper apps inside (Chrome, Chromium, Helium, Brave, Edge...); CEF and Electron apps carry theirs by name. */
+static BOOL is_chromium_framework(NSString *dir, NSString *name) {
+    if ([name isEqualToString:@"Chromium Embedded Framework.framework"] || [name isEqualToString:@"Electron Framework.framework"])
+        return YES;
+    NSString *helpers = [dir stringByAppendingPathComponent:[name stringByAppendingPathComponent:@"Versions/Current/Helpers"]];
+    return [name hasSuffix:@" Framework.framework"] && [[NSFileManager defaultManager] fileExistsAtPath:helpers];
+}
+
 /* What the app's main is given: for a browser built on Chromium (Chrome's open-source build, Electron and CEF apps
    alike) the switches that keep it in one process, without a JIT, drawing in software: what iOS allows. */
 static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
@@ -93,11 +102,7 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
     NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:fw error:nil];
     BOOL chromium = NO, branded = NO, electron = NO;
     for (NSString *n in names) {
-        /* Chromium-based browsers ship "<Name> Framework.framework" with Chromium's helper apps inside (Chrome,
-           Chromium, Helium, Brave, Edge...); CEF and Electron apps carry their framework by name. */
-        NSString *helpers = [fw stringByAppendingPathComponent:[n stringByAppendingPathComponent:@"Versions/Current/Helpers"]];
-        if ([n isEqualToString:@"Chromium Embedded Framework.framework"] || [n isEqualToString:@"Electron Framework.framework"] ||
-            ([n hasSuffix:@" Framework.framework"] && [[NSFileManager defaultManager] fileExistsAtPath:helpers]))
+        if (is_chromium_framework(fw, n))
             chromium = YES;
         if ([n isEqualToString:@"Google Chrome Framework.framework"] || [n hasPrefix:@"Google Chrome for Testing"]) branded = YES;
         if ([n isEqualToString:@"Electron Framework.framework"]) electron = YES;
@@ -216,7 +221,8 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
             NSString *fwDir = [@(app_path) stringByAppendingPathComponent:@"Contents/Frameworks"];
             NSArray<NSString *> *fws = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:fwDir error:nil];
             for (NSString *fw in fws) {
-                if ([fw localizedCaseInsensitiveContainsString:@"Electron"] ||
+                if (is_chromium_framework(fwDir, fw) ||
+                    [fw localizedCaseInsensitiveContainsString:@"Electron"] ||
                     [fw localizedCaseInsensitiveContainsString:@"Chromium"] ||
                     [fw localizedCaseInsensitiveContainsString:@"CEF"]) {
                     needsChromiumHighHold = YES;

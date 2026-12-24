@@ -1961,6 +1961,30 @@ static void *curl_override(const char *sym) {
     return NULL;
 }
 
+/* The device's own libcurl, or NULL where the offline stand-in above answers instead: on a system without one, for
+   the games it was written for (GOG Galaxy's library), and for Intel programs, whose callbacks the real library would
+   call as arm64 code. Decided once, for every curl symbol: a handle of one kind must never reach the other. */
+static void *host_curl(void) {
+    static int decided;
+    static void *lib;
+    if (decided) return lib;
+    const char *why = NULL;
+    for (TlImage *im = g_images; im && !why; im = im->next) {
+        const char *base = strrchr(im->path, '/');
+        base = base ? base + 1 : im->path;
+        if (im->is_x86_64) why = "Intel program";
+        else if (strstr(base, "Cyberpunk2077") || strstr(base, "Galaxy")) why = "GOG Galaxy";
+    }
+    if (!why) {
+        lib = dlopen("/usr/lib/libcurl.4.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (lib && (!dlsym(lib, "curl_easy_init") || !dlsym(lib, "curl_easy_perform"))) lib = NULL;
+        if (!lib) why = "the system has none";
+    }
+    decided = 1;
+    tl_log("curl: %s%s", lib ? "using the system's libcurl" : "offline stand-in, ", lib ? "" : why);
+    return lib;
+}
+
 /* ---- minimal Steamworks shim (DLC, language, persona, ContextInit) ---- */
 static uintptr_t tl_steam_noop(void) { return 0; }
 static int tl_steam_ret1(void) { return 1; }
@@ -2304,7 +2328,8 @@ static uint64_t host_symbol(void *handle, const char *install_name, const char *
         if (s) { *found = 1; return (uint64_t)s; }
     }
     if (sym && (!install_name || strstr(install_name, "libcurl")) && !strncmp(sym, "_curl_", 6)) {
-        void *s = curl_override(sym);
+        void *real = host_curl();
+        void *s = real ? dlsym(real, sym + 1) : curl_override(sym);
         if (s) { *found = 1; return (uint64_t)s; }
     }
     if (!install_name || strstr(install_name, "libSystem") || !strncmp(install_name, "/usr/lib/system/", 16) ||
