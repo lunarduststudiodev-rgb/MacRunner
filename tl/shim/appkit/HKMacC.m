@@ -1234,6 +1234,22 @@ static MTLCompileOptions *hk_ms_fixCompileOptions(MTLCompileOptions *o, MTLLangu
     return opts;
 }
 
+/* "ray_data" is an address space keyword from MSL 2.3 on, and a plain name to a source written for an older version
+   (Blender's eevee_raytracing_denoise_spatial has a variable of that name), which hk_ms_fixCompileOptions moves past
+   2.3. Rename it there; the same length keeps the columns of compile errors right. o is the caller's own options. */
+static NSString *hk_ms_fixSource(NSString *src, MTLCompileOptions *o) {
+    if (!src || !o || o.languageVersion == 0 || o.languageVersion >= MTLLanguageVersion2_3) return src;
+    if ([src rangeOfString:@"ray_data"].location == NSNotFound) return src;
+    NSString *fixed = [src stringByReplacingOccurrencesOfString:@"(?<![A-Za-z0-9_])ray_data(?![A-Za-z0-9_])"
+                                                     withString:@"ray_dat_"
+                                                        options:NSRegularExpressionSearch
+                                                          range:NSMakeRange(0, src.length)];
+    if ([fixed isEqualToString:src]) return src;
+    fprintf(stderr, "[HKMetal] renamed \"ray_data\" (a keyword since MSL 2.3) in shader source (%lu chars)\n",
+            (unsigned long)src.length);
+    return fixed;
+}
+
 static void hk_ms_log_msl_bump(MTLCompileOptions *o, MTLCompileOptions *opts) {
     if (!o || !opts || o.languageVersion == opts.languageVersion) return;
     static _Atomic int bumped;
@@ -1279,12 +1295,13 @@ static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, N
         MTLCompileOptions *opts = hk_ms_fixCompileOptions(o, MTLLanguageVersion2_4);
         NSError * __autoreleasing callErr = nil;
         hk_ms_log_msl_bump(o, opts);
+        NSString *text = hk_ms_fixSource(src, o);
         fprintf(stderr, "[HKMetal] compile source begin (%lu chars)\n", (unsigned long)src.length);
-        r = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, opts, &callErr) : nil;
+        r = g_hk_oLibSource ? g_hk_oLibSource(self, c, text, opts, &callErr) : nil;
         MTLCompileOptions *retry = r ? nil : hk_ms_retryCompileOptions(opts);
         if (retry && g_hk_oLibSource) {
             NSError * __autoreleasing retryErr = nil;
-            r = g_hk_oLibSource(self, c, src, retry, &retryErr);
+            r = g_hk_oLibSource(self, c, text, retry, &retryErr);
             hk_ms_report_retry("newLibraryWithSource", r, retryErr, retry, src.length);
             if (r) callErr = retryErr;
         }
@@ -1309,7 +1326,7 @@ static void hk_ms_libSourceAsync(id self, SEL c, NSString *src, MTLCompileOption
     MTLCompileOptions *opts = hk_ms_fixCompileOptions(o, MTLLanguageVersion2_4);
     hk_ms_log_msl_bump(o, opts);
     /* The caller may change its source or options once this returns, before the retry reads them. */
-    NSString *text = [src copy];
+    NSString *text = [hk_ms_fixSource(src, o) copy];
     MTLCompileOptions *retry = hk_ms_retryCompileOptions(opts);
     NSString *detail = [NSString stringWithFormat:@"(%lu chars)", (unsigned long)text.length];
     g_hk_oLibSourceAsync(self, c, text, opts, ^(id<MTLLibrary> lib, NSError *err) {
