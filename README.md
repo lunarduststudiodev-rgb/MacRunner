@@ -1,13 +1,13 @@
 <p align="center"><img src="docs/branding/macrunner-icon.png" width="128" alt="MacRunner icon"></p>
 <h1 align="center">MacRunner</h1>
 <p align="center"><strong>Mac apps on your iPad</strong><br>Runs macOS apps directly on iPadOS and iOS. No virtual machine, no streaming.</p>
-<p align="center"><a href="https://github.com/lunarduststudiodev-rgb/MacRunner/actions/workflows/build-macrunner.yml"><img src="https://github.com/lunarduststudiodev-rgb/MacRunner/actions/workflows/build-macrunner.yml/badge.svg?branch=main" alt="Build status"></a> <img src="docs/branding/platform-badge.svg" alt="iPadOS and iOS 17 or later"> <img src="docs/branding/apps-badge.svg" alt="Runs Apple Silicon Mac apps"> <a href="LICENSE"><img src="docs/branding/license-badge.svg" alt="License: GPL-3.0-or-later"></a></p>
+<p align="center"><a href="https://github.com/lunarduststudiodev-rgb/MacRunner/actions/workflows/build-macrunner.yml"><img src="https://github.com/lunarduststudiodev-rgb/MacRunner/actions/workflows/build-macrunner.yml/badge.svg?branch=main" alt="Build status"></a> <img src="docs/branding/platform-badge.svg" alt="iPadOS and iOS 17 or later"> <img src="docs/branding/apps-badge.svg" alt="Runs Apple Silicon Mac apps"> <img src="docs/branding/status-badge.svg" alt="Status: early experimental build"> <a href="LICENSE"><img src="docs/branding/license-badge.svg" alt="License: GPL-3.0-or-later"></a></p>
 
 MacRunner opens Mac applications on an iPad without starting macOS. It loads the app's own Apple Silicon code into its process and supplies the parts of macOS the app expects, such as windows, menus, files, input and Metal graphics, on top of iPadOS.
 
 Add an app from the built-in store or import a `.dmg`, `.pkg`, `.app` or archive, choose its launch settings, and tap **Launch**.
 
-> **Work in progress:** some apps run well, some need fixes, and some will not start. Compatibility varies by app, device and iPadOS version. See [Compatibility](#compatibility).
+> **⚠️ Early experimental build:** everything in MacRunner is still experimental, including the apps listed as running. Expect bugs, crashes and missing features, and keep backups of important files. Compatibility varies by app, device and iPadOS version. See [Compatibility](#compatibility).
 
 [Download the IPA](https://github.com/lunarduststudiodev-rgb/MacRunner/releases/latest/download/MacRunner.ipa) · [Getting started](#getting-started) · [Features](#features) · [Screenshots](#screenshots) · [Compatibility](#compatibility) · [How it works](#how-it-works) · [FAQ](#faq)
 
@@ -105,7 +105,7 @@ Screenshots were taken with MacRunner 0.0.122 on an M1 iPad Pro with 8 GB of RAM
 
 ## Compatibility
 
-These results come from one M1 iPad Pro running iPadOS 27. They are observations, not guarantees for other devices or app versions.
+MacRunner is an early experimental build. "Runs" means the app opens and has been used, not that every feature works. These results come from one M1 iPad Pro running iPadOS 27. They are observations, not guarantees for other devices or app versions.
 
 | App | Result |
 | --- | --- |
