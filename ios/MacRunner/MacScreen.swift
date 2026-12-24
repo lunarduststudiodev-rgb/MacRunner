@@ -1660,6 +1660,7 @@ struct MacAppScreen: View {
     @State private var started = false
     @State private var trackpad = UserDefaults.standard.object(forKey: MacScreenUIView.trackpadKey) as? Bool ?? false
     @State private var hudHidden = false
+    @State private var showFolders = false
     @AppStorage("henge.tl.resAuto") private var resAuto = true
     @AppStorage("henge.tl.resW") private var resW = 0
     @AppStorage("henge.tl.resH") private var resH = 0
@@ -1774,6 +1775,18 @@ struct MacAppScreen: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel(trackpad ? L10n.text("Trackpad Mode") : L10n.text("Direct Touch Mode"))
                             MacMenuButton().frame(width: 38, height: 38)
+                            Button {
+                                PointerLock.set(false)
+                                MacScreenHub.shared.view?.endEditing(true)
+                                MacScreenHub.shared.view?.resignFirstResponder()
+                                showFolders = true
+                            } label: {
+                                Image(systemName: "folder.badge.plus")
+                                    .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+                                    .frame(width: 38, height: 38).background(.black.opacity(0.55), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.text("iPad Folders & Files"))
                             Button { MacScreenHub.shared.view?.toggleKeyboard() } label: {
                                 Image(systemName: "keyboard").font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
                                     .frame(width: 38, height: 38).background(.black.opacity(0.55), in: Circle())
@@ -1810,6 +1823,12 @@ struct MacAppScreen: View {
                 MacFPSOverlay()
                     .zIndex(101)
             }
+            if showFolders {
+                MacInAppFoldersOverlay(appName: app.name) {
+                    showFolders = false
+                }
+                .zIndex(200)
+            }
             if let loadFailure {
                 ZStack {
                     Color.black.opacity(0.65).ignoresSafeArea()
@@ -1845,6 +1864,7 @@ struct MacAppScreen: View {
     private func start() async {
         guard !started else { return }
         started = true
+        MacLinkedFoldersStore.shared.prepare()
         // 2x at most: the Mac's screen is shown scaled down to fit, and the app draws in software
         henge_tl_app_set_screen(screen.width, screen.height, screenScale)
         HengeLog.log("macapps", "screen \(Int(screen.width))x\(Int(screen.height)) scale=\(screenScale) auto=\(resAuto)")
@@ -1867,6 +1887,243 @@ struct MacAppScreen: View {
         }
         try? await Task.sleep(nanoseconds: 4_000_000_000)
         status = ""
+    }
+}
+
+private enum MacInAppPickerMode: Identifiable {
+    case linkFolder
+    case importFile
+
+    var id: Int {
+        switch self {
+        case .linkFolder: return 1
+        case .importFile: return 2
+        }
+    }
+
+    var types: [UTType] {
+        switch self {
+        case .linkFolder: return [.folder]
+        case .importFile: return [.item]
+        }
+    }
+}
+
+private struct MacInAppFoldersOverlay: View {
+    let appName: String
+    let onClose: () -> Void
+    @ObservedObject private var store = MacLinkedFoldersStore.shared
+    @State private var pickerMode: MacInAppPickerMode?
+    @State private var copiedID: String?
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.55)
+                .ignoresSafeArea()
+                .onTapGesture { onClose() }
+
+            VStack(spacing: 0) {
+                HStack {
+                    Label("iPad Folders & Files", systemImage: "folder.badge.plus")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Button("Done") { onClose() }
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 6)
+                        .background(Color.accentColor, in: Capsule())
+                        .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+
+                Divider().overlay(Color.white.opacity(0.12))
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Grant \(appName) access to any iPad folder (On My iPad, Downloads, iCloud Drive, or USB drives). Linked folders appear under Volumes, System, and iPad Folders inside File → Open.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.75))
+
+                        HStack(spacing: 10) {
+                            Button {
+                                pickerMode = .linkFolder
+                            } label: {
+                                Label("Link iPad Folder", systemImage: "folder.badge.plus")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(Color.accentColor, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                pickerMode = .importFile
+                            } label: {
+                                Label("Import File", systemImage: "doc.badge.plus")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 11)
+                                    .background(Color.white.opacity(0.16), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if let notice = store.lastNotice {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                                Text(notice).font(.system(size: 12)).foregroundStyle(.white.opacity(0.9))
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.green.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+                        if let err = store.lastError {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                Text(err).font(.system(size: 12)).foregroundStyle(.white.opacity(0.9))
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.orange.opacity(0.18), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Built-in MacRunner Folder")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.55))
+                            folderRow(
+                                id: "files",
+                                title: "MacRunner Files",
+                                subtitle: "Files app › On My iPad › MacRunner › Files",
+                                path: MacLinkedFoldersStore.filesFolder.path,
+                                removableBadge: nil,
+                                onRemove: nil
+                            )
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Linked iPad Folders (\(store.folders.count))")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.55))
+                            if store.folders.isEmpty {
+                                Text("No iPad folders linked yet. Tap “Link iPad Folder” above to allow \(appName) to open folders outside MacRunner.")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            } else {
+                                ForEach(store.folders) { folder in
+                                    folderRow(
+                                        id: folder.id.uuidString,
+                                        title: folder.name,
+                                        subtitle: folder.url.path,
+                                        path: folder.url.path,
+                                        removableBadge: folder.isPersistent ? nil : "Session",
+                                        onRemove: { store.unlinkFolder(folder) }
+                                    )
+                                }
+                            }
+                        }
+
+                        Text("Tip: If Blender's File Browser is already open, reopen File → Open or open “iPad Folders” to see newly linked folders.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                    .padding(20)
+                }
+            }
+            .frame(maxWidth: 480, maxHeight: 540)
+            .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 1))
+            .shadow(color: .black.opacity(0.45), radius: 28, y: 12)
+            .padding(24)
+        }
+        .sheet(item: $pickerMode) { mode in
+            MacDocumentPickerSheet(
+                contentTypes: mode.types,
+                onPick: { url in
+                    pickerMode = nil
+                    switch mode {
+                    case .linkFolder:
+                        store.linkFolder(url)
+                    case .importFile:
+                        store.importDocumentFile(url)
+                    }
+                },
+                onCancel: {
+                    pickerMode = nil
+                }
+            )
+            .ignoresSafeArea()
+        }
+    }
+
+    private func folderRow(
+        id: String,
+        title: String,
+        subtitle: String,
+        path: String,
+        removableBadge: String?,
+        onRemove: (() -> Void)?
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: onRemove == nil ? "folder.fill" : "externaldrive.fill.badge.checkmark")
+                .font(.system(size: 16))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let removableBadge {
+                        Text(removableBadge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.2), in: Capsule())
+                    }
+                }
+                Text(subtitle)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer()
+            Button {
+                UIPasteboard.general.string = path
+                copiedID = id
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    if copiedID == id { copiedID = nil }
+                }
+            } label: {
+                Image(systemName: copiedID == id ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 13))
+                    .foregroundStyle(copiedID == id ? .green : .white.opacity(0.8))
+                    .frame(width: 30, height: 30)
+                    .background(Color.white.opacity(0.1), in: Circle())
+            }
+            .buttonStyle(.plain)
+            if let onRemove {
+                Button(action: onRemove) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.red.opacity(0.9))
+                        .frame(width: 30, height: 30)
+                        .background(Color.red.opacity(0.15), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(11)
+        .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 

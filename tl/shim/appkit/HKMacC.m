@@ -2286,19 +2286,255 @@ HK_FN(OSStatus, AESendMessage, (const HKAEDesc *event, HKAEDesc *reply, int32_t 
     return kHKErrAEEventNotHandled;
 }
 
+/* ================================================================ Linked iPad Folders & macOS File Browser Compat */
+
+typedef struct {
+    char *name;
+    char *path;
+    int removable;
+} HKLinkedFolderEntry;
+
+static pthread_mutex_t g_hk_linked_lock = PTHREAD_MUTEX_INITIALIZER;
+static HKLinkedFolderEntry *g_hk_linked_folders = NULL;
+static int g_hk_linked_count = 0;
+static int g_hk_linked_cap = 0;
+
+void hk_linked_folders_clear(void) {
+    pthread_mutex_lock(&g_hk_linked_lock);
+    for (int i = 0; i < g_hk_linked_count; i++) {
+        free(g_hk_linked_folders[i].name);
+        free(g_hk_linked_folders[i].path);
+    }
+    g_hk_linked_count = 0;
+    pthread_mutex_unlock(&g_hk_linked_lock);
+}
+
+void hk_linked_folders_add(const char *name, const char *path, int removable) {
+    if (!name || !*name || !path || !*path) return;
+    pthread_mutex_lock(&g_hk_linked_lock);
+    if (g_hk_linked_count >= g_hk_linked_cap) {
+        int ncap = g_hk_linked_cap ? g_hk_linked_cap * 2 : 8;
+        HKLinkedFolderEntry *nb = realloc(g_hk_linked_folders, (size_t)ncap * sizeof(*nb));
+        if (!nb) {
+            pthread_mutex_unlock(&g_hk_linked_lock);
+            return;
+        }
+        g_hk_linked_folders = nb;
+        g_hk_linked_cap = ncap;
+    }
+    g_hk_linked_folders[g_hk_linked_count].name = strdup(name);
+    g_hk_linked_folders[g_hk_linked_count].path = strdup(path);
+    g_hk_linked_folders[g_hk_linked_count].removable = removable ? 1 : 0;
+    g_hk_linked_count++;
+    pthread_mutex_unlock(&g_hk_linked_lock);
+}
+
+static NSArray<NSDictionary *> *hk_copy_linked_folders_snapshot(void) {
+    NSMutableArray<NSDictionary *> *list = [NSMutableArray array];
+    pthread_mutex_lock(&g_hk_linked_lock);
+    for (int i = 0; i < g_hk_linked_count; i++) {
+        if (!g_hk_linked_folders[i].name || !g_hk_linked_folders[i].path) continue;
+        NSString *name = [NSString stringWithUTF8String:g_hk_linked_folders[i].name];
+        NSString *path = [NSString stringWithUTF8String:g_hk_linked_folders[i].path];
+        if (name.length && path.length) {
+            [list addObject:@{
+                @"name" : name,
+                @"path" : path,
+                @"removable" : @(g_hk_linked_folders[i].removable != 0),
+            }];
+        }
+    }
+    pthread_mutex_unlock(&g_hk_linked_lock);
+    return list;
+}
+
+#if TARGET_OS_IPHONE
+static char kHKVolumeMetaKey;
+static IMP g_hk_orig_mounted_volumes;
+static IMP g_hk_orig_url_resource_values;
+static IMP g_hk_orig_url_get_resource_value;
+
+static NSURL *hk_tagged_volume_url(NSString *path, NSString *label, BOOL isLocal, BOOL isRemovable) {
+    if (!path.length) return nil;
+    NSURL *url = [NSURL fileURLWithPath:path isDirectory:YES];
+    if (!url) return nil;
+    NSDictionary *meta = @{
+        NSURLVolumeLocalizedNameKey : label ?: url.lastPathComponent ?: @"Folder",
+        NSURLVolumeNameKey : label ?: url.lastPathComponent ?: @"Folder",
+        NSURLVolumeIsLocalKey : @(isLocal),
+        NSURLVolumeIsRemovableKey : @(isRemovable),
+    };
+    objc_setAssociatedObject(url, &kHKVolumeMetaKey, meta, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return url;
+}
+
+static NSDictionary<NSURLResourceKey, id> *hk_url_resource_values(
+    NSURL *self, SEL _cmd, NSArray<NSURLResourceKey> *keys, NSError * __autoreleasing *error) {
+    typedef NSDictionary<NSURLResourceKey, id> *(*OrigFn)(id, SEL, NSArray<NSURLResourceKey> *, NSError * __autoreleasing *);
+    NSDictionary *meta = objc_getAssociatedObject(self, &kHKVolumeMetaKey);
+    if (!meta) {
+        return g_hk_orig_url_resource_values ? ((OrigFn)g_hk_orig_url_resource_values)(self, _cmd, keys, error) : nil;
+    }
+    NSError * __autoreleasing localErr = nil;
+    NSDictionary<NSURLResourceKey, id> *orig = g_hk_orig_url_resource_values
+        ? ((OrigFn)g_hk_orig_url_resource_values)(self, _cmd, keys, &localErr)
+        : nil;
+    NSMutableDictionary<NSURLResourceKey, id> *merged = orig ? [orig mutableCopy] : [NSMutableDictionary dictionary];
+    if (keys.count > 0) {
+        for (NSURLResourceKey k in keys) {
+            id v = meta[k];
+            if (v != nil) merged[k] = v;
+        }
+    } else {
+        [merged addEntriesFromDictionary:meta];
+    }
+    if (error) *error = (merged.count > 0) ? nil : localErr;
+    return merged;
+}
+
+static BOOL hk_url_get_resource_value(
+    NSURL *self, SEL _cmd, id __autoreleasing *value, NSURLResourceKey key, NSError * __autoreleasing *error) {
+    NSDictionary *meta = objc_getAssociatedObject(self, &kHKVolumeMetaKey);
+    if (meta && key && meta[key] != nil) {
+        if (value) *value = meta[key];
+        if (error) *error = nil;
+        return YES;
+    }
+    typedef BOOL (*OrigFn)(id, SEL, id __autoreleasing *, NSURLResourceKey, NSError * __autoreleasing *);
+    return g_hk_orig_url_get_resource_value ? ((OrigFn)g_hk_orig_url_get_resource_value)(self, _cmd, value, key, error) : NO;
+}
+
+static NSArray<NSURL *> *hk_fm_mounted_volumes(NSFileManager *self, SEL _cmd, NSArray<NSURLResourceKey> *keys, NSUInteger options) {
+    (void)self; (void)_cmd; (void)keys; (void)options;
+    NSMutableArray<NSURL *> *out = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (docs.length && access(docs.fileSystemRepresentation, R_OK | X_OK) == 0) {
+        NSString *filesDir = [docs stringByAppendingPathComponent:@"Files"];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:filesDir isDirectory:&isDir] && isDir && access(filesDir.fileSystemRepresentation, R_OK | X_OK) == 0) {
+            NSURL *u = hk_tagged_volume_url(filesDir, @"MacRunner Files", YES, NO);
+            if (u && ![seen containsObject:filesDir]) { [out addObject:u]; [seen addObject:filesDir]; }
+        }
+        NSURL *docURL = hk_tagged_volume_url(docs, @"MacRunner", YES, NO);
+        if (docURL && ![seen containsObject:docs]) { [out addObject:docURL]; [seen addObject:docs]; }
+    }
+
+    NSArray<NSDictionary *> *linked = hk_copy_linked_folders_snapshot();
+    for (NSDictionary *item in linked) {
+        NSString *name = item[@"name"];
+        NSString *path = item[@"path"];
+        if (!path.length || [seen containsObject:path]) continue;
+        if (access(path.fileSystemRepresentation, R_OK | X_OK) != 0) continue;
+        NSURL *u = hk_tagged_volume_url(path, name, YES, YES);
+        if (u) {
+            [out addObject:u];
+            [seen addObject:path];
+        }
+    }
+    return out;
+}
+
+void hk_install_mac_fs_compat(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL mvSel = sel_registerName("mountedVolumeURLsIncludingResourceValuesForKeys:options:");
+        Method mvM = class_getInstanceMethod([NSFileManager class], mvSel);
+        if (mvM) {
+            (void)method_setImplementation(mvM, (IMP)hk_fm_mounted_volumes);
+        } else {
+            class_addMethod([NSFileManager class], mvSel, (IMP)hk_fm_mounted_volumes, "@@:@Q");
+        }
+        Method rvM = class_getInstanceMethod([NSURL class], @selector(resourceValuesForKeys:error:));
+        if (rvM) {
+            g_hk_orig_url_resource_values = method_setImplementation(rvM, (IMP)hk_url_resource_values);
+        }
+        Method grvM = class_getInstanceMethod([NSURL class], @selector(getResourceValue:forKey:error:));
+        if (grvM) {
+            g_hk_orig_url_get_resource_value = method_setImplementation(grvM, (IMP)hk_url_get_resource_value);
+        }
+    });
+}
+#else
+void hk_install_mac_fs_compat(void) {}
+#endif
+
+HK_CFSTRING(kLSSharedFileListFavoriteItems, "com.apple.LSSharedFileList.FavoriteItems");
+HK_CFSTRING(kLSSharedFileListFavoriteVolumes, "com.apple.LSSharedFileList.FavoriteVolumes");
+HK_CFSTRING(kLSSharedFileListLoginItemHidden, "com.apple.loginitem.HideOnLaunch");
+HK_CFSTRING(kLSSharedFileListSessionLoginItems, "com.apple.LSSharedFileList.SessionLoginItems");
+
 HK_FN(OSStatus, LSRegisterURL, (CFURLRef url, Boolean update)) { return kHKLSUnknownErr; }
-HK_FN(void *, LSSharedFileListCreate, (CFAllocatorRef allocator, CFStringRef type, CFTypeRef options)) { return NULL; }
+HK_FN(void *, LSSharedFileListCreate, (CFAllocatorRef allocator, CFStringRef type, CFTypeRef options)) {
+    (void)allocator; (void)options;
+    CFStringRef tag = type ? type : hk_kLSSharedFileListFavoriteItems;
+    return (void *)CFStringCreateCopy(NULL, tag);
+}
 HK_FN(CFArrayRef, LSSharedFileListCopySnapshot, (void *list, uint32_t *seed)) {
-    if (seed) *seed = 0;
-    return NULL;
+    if (seed) *seed = 1;
+    NSMutableArray<NSURL *> *items = [NSMutableArray array];
+    if (list && CFGetTypeID((CFTypeRef)list) == CFStringGetTypeID() &&
+        (CFEqual((CFTypeRef)list, hk_kLSSharedFileListFavoriteItems) ||
+         CFEqual((CFTypeRef)list, hk_kLSSharedFileListFavoriteVolumes))) {
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        void (^addDir)(NSString *) = ^(NSString *path) {
+            if (!path.length || [seen containsObject:path]) return;
+            if (access(path.fileSystemRepresentation, R_OK | X_OK) != 0) return;
+            NSURL *u = [NSURL fileURLWithPath:path isDirectory:YES];
+            if (u) { [items addObject:u]; [seen addObject:path]; }
+        };
+
+        const char *envHome = getenv("HOME");
+        NSString *home = (envHome && *envHome) ? [NSString stringWithUTF8String:envHome] : nil;
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+
+        if (docs.length) {
+            addDir([docs stringByAppendingPathComponent:@"Files"]);
+            addDir(docs);
+            addDir([docs stringByAppendingPathComponent:@"iPad Folders"]);
+        }
+        if (home.length) {
+            addDir(home);
+            addDir([home stringByAppendingPathComponent:@"Desktop"]);
+            addDir([home stringByAppendingPathComponent:@"Downloads"]);
+            addDir([home stringByAppendingPathComponent:@"Documents"]);
+        }
+        for (NSDictionary *entry in hk_copy_linked_folders_snapshot()) {
+            addDir(entry[@"path"]);
+        }
+    }
+    return (CFArrayRef)CFBridgingRetain([items copy]);
 }
 HK_FN(void *, LSSharedFileListInsertItemURL, (void *list, void *after, CFStringRef name, void *icon, CFURLRef url,
                                               CFDictionaryRef set, CFArrayRef clear)) {
+    (void)list; (void)after; (void)name; (void)icon; (void)url; (void)set; (void)clear;
     return NULL;
 }
-HK_FN(CFTypeRef, LSSharedFileListItemCopyProperty, (void *item, CFStringRef name)) { return NULL; }
+HK_FN(CFTypeRef, LSSharedFileListItemCopyProperty, (void *item, CFStringRef name)) {
+    (void)item; (void)name;
+    return NULL;
+}
+HK_FN(OSStatus, LSSharedFileListItemResolve, (void *item, uint32_t flags, CFURLRef *outURL, void *outRef)) {
+    (void)flags; (void)outRef;
+    if (outURL) *outURL = NULL;
+    if (!item) return kHKLSUnknownErr;
+    id obj = (__bridge id)item;
+    if ([obj isKindOfClass:[NSURL class]]) {
+        if (outURL) *outURL = (CFURLRef)CFBridgingRetain(obj);
+        return 0;
+    }
+    return kHKLSUnknownErr;
+}
 HK_FN(CFURLRef, LSSharedFileListItemCopyResolvedURL, (void *item, uint32_t flags, CFErrorRef *error)) {
+    (void)flags;
     if (error) *error = NULL;
+    if (!item) return NULL;
+    id obj = (__bridge id)item;
+    if ([obj isKindOfClass:[NSURL class]]) {
+        return (CFURLRef)CFBridgingRetain(obj);
+    }
     return NULL;
 }
 HK_FN(OSStatus, LSSharedFileListItemRemove, (void *list, void *item)) { return kHKLSUnknownErr; }
@@ -2312,8 +2548,6 @@ HK_CFSTRING(kLSQuarantineOriginURLKey, "LSQuarantineOriginURL");
 HK_CFSTRING(kLSQuarantineTypeKey, "LSQuarantineType");
 HK_CFSTRING(kLSQuarantineTypeOtherDownload, "LSQuarantineTypeOtherDownload");
 HK_CFSTRING(kLSQuarantineTypeWebDownload, "LSQuarantineTypeWebDownload");
-HK_CFSTRING(kLSSharedFileListLoginItemHidden, "com.apple.loginitem.HideOnLaunch");
-HK_CFSTRING(kLSSharedFileListSessionLoginItems, "com.apple.LSSharedFileList.SessionLoginItems");
 HK_CFSTRING(_kLSOpenOptionBackgroundLaunchKey, "_kLSOpenOptionBackgroundLaunchKey");
 HK_CFSTRING(kMDItemWhereFroms, "kMDItemWhereFroms");
 /* A list position, not a string: any unique non-null reference does. */

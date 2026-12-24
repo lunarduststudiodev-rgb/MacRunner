@@ -1727,11 +1727,29 @@ private struct M3RAMPanelView: View {
 
 // MARK: - Settings Panel (Light/Dark Mode + Share/Copy Log + Attribution)
 
+private enum M3SettingsSheetItem: Identifiable {
+    case shareLog(URL)
+    case linkFolder
+    case importFile
+    case chooseInstallDrive
+
+    var id: String {
+        switch self {
+        case .shareLog(let url): return "share:\(url.path)"
+        case .linkFolder: return "linkFolder"
+        case .importFile: return "importFile"
+        case .chooseInstallDrive: return "chooseInstallDrive"
+        }
+    }
+}
+
 private struct M3SettingsPanelView: View {
     let p: M3Palette
+    @ObservedObject private var linkedFolders = MacLinkedFoldersStore.shared
+    @ObservedObject private var store = MacAppsStore.shared
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage("henge.tl.showFPS") private var showFPS = false
-    @State private var shareItem: M3ShareLogItem?
+    @State private var activeSheet: M3SettingsSheetItem?
     @State private var copiedLog = false
     @State private var shareErrorMessage: String?
 
@@ -1741,6 +1759,150 @@ private struct M3SettingsPanelView: View {
                 Text("Settings")
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(p.textPrimary)
+
+                // Linked iPad Folders card
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("iPad Folders & Files")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(p.textPrimary)
+                    Text("Link folders from On My iPad, Downloads, iCloud Drive, or USB drives so Blender and other Mac apps can browse and save files directly.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(p.textSecondary)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            activeSheet = .linkFolder
+                        } label: {
+                            Label("Link iPad Folder", systemImage: "folder.badge.plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(p.onPrimary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(p.primary, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            activeSheet = .importFile
+                        } label: {
+                            Label("Import File", systemImage: "doc.badge.plus")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(p.onPrimaryContainer)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(p.primaryContainer, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let notice = linkedFolders.lastNotice {
+                        Text(notice)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.successFg)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(p.successBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    if let err = linkedFolders.lastError {
+                        Text(err)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.warnFg)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(p.warnBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
+                    if linkedFolders.folders.isEmpty {
+                        Text("No external iPad folders linked yet. You can also drop files in the Files app under On My iPad › MacRunner › Files.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(p.textSecondary)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(p.surfaceHigh, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    } else {
+                        VStack(spacing: 8) {
+                            ForEach(linkedFolders.folders) { folder in
+                                HStack(spacing: 10) {
+                                    Image(systemName: "externaldrive.fill.badge.checkmark")
+                                        .font(.system(size: 16))
+                                        .foregroundStyle(p.primary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(folder.name)
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundStyle(p.textPrimary)
+                                                .lineLimit(1)
+                                            if !folder.isPersistent {
+                                                Text("Session")
+                                                    .font(.system(size: 10, weight: .semibold))
+                                                    .foregroundStyle(p.warnFg)
+                                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                                    .background(p.warnBg, in: Capsule())
+                                            }
+                                        }
+                                        Text(folder.url.path)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(p.textSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        linkedFolders.unlinkFolder(folder)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(p.dangerFg)
+                                            .frame(width: 30, height: 30)
+                                            .background(p.surface, in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(12)
+                                .background(p.surfaceHigh, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                        }
+                    }
+
+                    Divider().overlay(p.outline)
+
+                    HStack(spacing: 10) {
+                        Image(systemName: store.externalFolder != nil ? "externaldrive.fill" : "internaldrive")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(store.externalFolder != nil ? p.successFg : p.primary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("App Install Location")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.textSecondary)
+                            Text(store.externalFolder.map { "External: \($0.lastPathComponent)" } ?? "Internal Storage")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(p.textPrimary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        if store.externalFolder != nil {
+                            Button("Internal") {
+                                store.clearExternalFolder()
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(p.textSecondary)
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(p.surfaceHigh, in: Capsule())
+                            .buttonStyle(.plain)
+                        }
+                        Button("Choose Drive") {
+                            activeSheet = .chooseInstallDrive
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(p.onPrimaryContainer)
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(p.primaryContainer, in: Capsule())
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(20)
+                .background(p.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(p.outline, lineWidth: 1))
 
                 // Appearance card
                 VStack(alignment: .leading, spacing: 12) {
@@ -1855,9 +2017,42 @@ private struct M3SettingsPanelView: View {
             .padding(20)
         }
         .background(p.canvas)
-        .sheet(item: $shareItem) { item in
-            M3ActivityShareSheet(items: [item.url])
+        .sheet(item: $activeSheet) { item in
+            switch item {
+            case .shareLog(let url):
+                M3ActivityShareSheet(items: [url])
+                    .ignoresSafeArea()
+            case .linkFolder:
+                MacDocumentPickerSheet(
+                    contentTypes: [.folder],
+                    onPick: { url in
+                        activeSheet = nil
+                        linkedFolders.linkFolder(url)
+                    },
+                    onCancel: { activeSheet = nil }
+                )
                 .ignoresSafeArea()
+            case .importFile:
+                MacDocumentPickerSheet(
+                    contentTypes: [.item],
+                    onPick: { url in
+                        activeSheet = nil
+                        linkedFolders.importDocumentFile(url)
+                    },
+                    onCancel: { activeSheet = nil }
+                )
+                .ignoresSafeArea()
+            case .chooseInstallDrive:
+                MacDocumentPickerSheet(
+                    contentTypes: [.folder],
+                    onPick: { url in
+                        activeSheet = nil
+                        store.setExternalFolder(url)
+                    },
+                    onCancel: { activeSheet = nil }
+                )
+                .ignoresSafeArea()
+            }
         }
         .alert("Unable to Share Log", isPresented: Binding(
             get: { shareErrorMessage != nil },
@@ -1878,7 +2073,7 @@ private struct M3SettingsPanelView: View {
     private func shareLog() {
         do {
             let snapshotURL = try HengeLog.prepareShareSnapshot()
-            shareItem = M3ShareLogItem(url: snapshotURL)
+            activeSheet = .shareLog(snapshotURL)
         } catch {
             shareErrorMessage = error.localizedDescription
         }
@@ -1895,11 +2090,6 @@ private struct M3SettingsPanelView: View {
             shareErrorMessage = error.localizedDescription
         }
     }
-}
-
-private struct M3ShareLogItem: Identifiable {
-    let id = UUID()
-    let url: URL
 }
 
 private struct M3ActivityShareSheet: UIViewControllerRepresentable {

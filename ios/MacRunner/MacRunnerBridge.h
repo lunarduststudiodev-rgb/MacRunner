@@ -17,3 +17,5 @@ CGColorRef hk_object_cgcolor(id obj) CF_RETURNS_NOT_RETAINED;
 CGImageRef hk_object_cgimage(id obj) CF_RETURNS_NOT_RETAINED;
 void hk_swiftui_mount_hosted_view(void *ui_view_ptr);
 void hk_swiftui_run_app(void);
+void hk_linked_folders_clear(void);
+void hk_linked_folders_add(const char *name, const char *path, int removable);

@@ -81,10 +81,27 @@ struct MacRunnerApp: App {
             .onOpenURL { url in
                 HengeLog.log("app", "opened with \(url.absoluteString)")
                 if url.isFileURL {
-                    MacAppsStore.shared.bring(in: url)
+                    let ext = url.pathExtension.lowercased()
+                    let isAppOrInstaller = ext == "dmg" || ext == "pkg" || ext == "app" || MacAppsStore.isTarArchive(url)
+                    if isAppOrInstaller {
+                        MacAppsStore.shared.bring(in: url)
+                    } else {
+                        var isDir: ObjCBool = false
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        if exists && isDir.boolValue {
+                            MacLinkedFoldersStore.shared.linkFolder(url)
+                        } else {
+                            MacLinkedFoldersStore.shared.importDocumentFile(url)
+                        }
+                    }
                 } else {
                     MacRunnerLaunchRouter.shared.handleURL(url)
                 }
+            }
+            .onAppear {
+                MacLinkedFoldersStore.shared.prepare()
             }
         }
     }

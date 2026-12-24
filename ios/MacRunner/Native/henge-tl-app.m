@@ -325,19 +325,44 @@ static void dump_windows(void) {
     }
 }
 
+static void tl_ensure_symlink(NSFileManager *fm, NSString *linkPath, NSString *targetPath) {
+    if (!linkPath.length || !targetPath.length) return;
+    NSString *existing = [fm destinationOfSymbolicLinkAtPath:linkPath error:nil];
+    if (existing) {
+        if ([existing isEqualToString:targetPath]) return;
+        [fm removeItemAtPath:linkPath error:nil];
+    } else if ([fm fileExistsAtPath:linkPath]) {
+        return;
+    }
+    [fm createSymbolicLinkAtPath:linkPath withDestinationPath:targetPath error:nil];
+}
+
 static NSString *tl_shared_home(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *home = nil;
     const char *custom = getenv("HENGE_TL_HOME");
     if (custom && *custom) {
         home = @(custom);
     } else {
-        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         home = [docs stringByAppendingPathComponent:@"Shared/MacHome"];
     }
     NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:[home stringByAppendingPathComponent:@"Documents"] withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm createDirectoryAtPath:[home stringByAppendingPathComponent:@"Library/Application Support"] withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm createDirectoryAtPath:[home stringByAppendingPathComponent:@"Library/Preferences"] withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *sub in @[@"Desktop", @"Downloads", @"Documents", @"Movies", @"Music", @"Pictures",
+                            @"Library/Application Support", @"Library/Preferences", @"Library/Fonts"]) {
+        [fm createDirectoryAtPath:[home stringByAppendingPathComponent:sub]
+      withIntermediateDirectories:YES
+                       attributes:nil
+                            error:nil];
+    }
+    if (docs.length) {
+        NSString *filesDir = [docs stringByAppendingPathComponent:@"Files"];
+        NSString *ipadFoldersDir = [docs stringByAppendingPathComponent:@"iPad Folders"];
+        [fm createDirectoryAtPath:filesDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtPath:ipadFoldersDir withIntermediateDirectories:YES attributes:nil error:nil];
+        tl_ensure_symlink(fm, [home stringByAppendingPathComponent:@"Files"], filesDir);
+        tl_ensure_symlink(fm, [home stringByAppendingPathComponent:@"iPad Folders"], ipadFoldersDir);
+        tl_ensure_symlink(fm, [home stringByAppendingPathComponent:@"MacRunner"], docs);
+    }
     return home;
 }
 
