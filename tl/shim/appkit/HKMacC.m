@@ -1133,23 +1133,25 @@ static id hk_ms_texView5(id self, SEL c, MTLPixelFormat fmt, MTLTextureType type
 }
 
 typedef id (*HKNewVoidFn)(id, SEL) NS_RETURNS_RETAINED;
-typedef id (*HKNewBundleFn)(id, SEL, NSBundle *, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewSourceFn)(id, SEL, NSString *, MTLCompileOptions *, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewFileFn)(id, SEL, NSString *, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewURLFn)(id, SEL, NSURL *, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewDataFn)(id, SEL, dispatch_data_t, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewDescErrFn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewBundleFn)(id, SEL, NSBundle *, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef id (*HKNewSourceFn)(id, SEL, NSString *, MTLCompileOptions *, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef void (*HKNewSourceAsyncFn)(id, SEL, NSString *, MTLCompileOptions *, MTLNewLibraryCompletionHandler);
+typedef id (*HKNewFileFn)(id, SEL, NSString *, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef id (*HKNewURLFn)(id, SEL, NSURL *, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef id (*HKNewDataFn)(id, SEL, dispatch_data_t, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef id (*HKNewDescErrFn)(id, SEL, id, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
 typedef id (*HKNewFuncNameFn)(id, SEL, NSString *) NS_RETURNS_RETAINED;
-typedef id (*HKNewFuncConstFn)(id, SEL, NSString *, MTLFunctionConstantValues *, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewFuncDescFn)(id, SEL, MTLFunctionDescriptor *, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewPipeErrFn)(id, SEL, MTLRenderPipelineDescriptor *, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewPipeReflFn)(id, SEL, MTLRenderPipelineDescriptor *, NSUInteger, void *, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewCompFnErrFn)(id, SEL, id, NSError **) NS_RETURNS_RETAINED;
-typedef id (*HKNewCompDescReflFn)(id, SEL, MTLComputePipelineDescriptor *, NSUInteger, void *, NSError **) NS_RETURNS_RETAINED;
+typedef id (*HKNewFuncConstFn)(id, SEL, NSString *, MTLFunctionConstantValues *, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef id (*HKNewFuncDescFn)(id, SEL, MTLFunctionDescriptor *, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef id (*HKNewPipeErrFn)(id, SEL, MTLRenderPipelineDescriptor *, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef id (*HKNewPipeReflFn)(id, SEL, MTLRenderPipelineDescriptor *, NSUInteger, void *, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef id (*HKNewCompFnErrFn)(id, SEL, id, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
+typedef id (*HKNewCompDescReflFn)(id, SEL, MTLComputePipelineDescriptor *, NSUInteger, void *, NSError * __autoreleasing *) NS_RETURNS_RETAINED;
 
 static HKNewVoidFn g_hk_oDefaultLib;
 static HKNewBundleFn g_hk_oDefaultLibBundle;
 static HKNewSourceFn g_hk_oLibSource;
+static HKNewSourceAsyncFn g_hk_oLibSourceAsync;
 static HKNewFileFn g_hk_oLibFile;
 static HKNewURLFn g_hk_oLibURL;
 static HKNewDataFn g_hk_oLibData;
@@ -1218,6 +1220,17 @@ static void hk_ms_report_library(const char *what, id lib, NSError *err, NSStrin
     }
 }
 
+/* macOS MSL 2.1-2.3 includes SIMD-group reductions (simd_min, simd_max, simd_or, simd_and, simd_xor,
+   simd_sum, simd_product, simd_prefix_*) that iOS/iPadOS Metal only exposes starting in MSL 2.4+.
+   Upgrade explicit <2.4 compile options so macOS shaders (such as Blender EEVEE) compile cleanly. */
+static MTLCompileOptions *hk_ms_fixCompileOptions(MTLCompileOptions *o, MTLLanguageVersion minVer) {
+    if (!o) return nil;
+    if (o.languageVersion == 0 || o.languageVersion >= minVer) return o;
+    MTLCompileOptions *opts = [o copy];
+    opts.languageVersion = minVer;
+    return opts;
+}
+
 static id hk_ms_defaultLib(id self, SEL c) NS_RETURNS_RETAINED;
 static id hk_ms_defaultLib(id self, SEL c) {
     id r = g_hk_oDefaultLib ? g_hk_oDefaultLib(self, c) : nil;
@@ -1230,23 +1243,53 @@ static id hk_ms_defaultLibBundle(id self, SEL c, NSBundle *b, NSError **err) {
     hk_ms_report_library("newDefaultLibraryWithBundle", r, r || !err ? nil : *err, b.bundlePath);
     return r;
 }
-static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError **err) NS_RETURNS_RETAINED;
-static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError **err) {
+static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError * __autoreleasing *err) NS_RETURNS_RETAINED;
+static id hk_ms_libSource(id self, SEL c, NSString *src, MTLCompileOptions *o, NSError * __autoreleasing *err) {
     static dispatch_semaphore_t sem;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ sem = dispatch_semaphore_create(2); });
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     id r = nil;
-    NSError *localErr = nil;
+    NSError *savedErr = nil;
     @autoreleasepool {
+        MTLCompileOptions *opts = hk_ms_fixCompileOptions(o, MTLLanguageVersion2_4);
+        NSError * __autoreleasing callErr = nil;
+        if (o && opts && o.languageVersion != opts.languageVersion) {
+            static _Atomic int bumped;
+            if (atomic_fetch_add(&bumped, 1) < 5)
+                fprintf(stderr, "[HKMetal] raised shader MSL version 0x%lx -> 0x%lx for iPadOS SIMD compat\n",
+                        (unsigned long)o.languageVersion, (unsigned long)opts.languageVersion);
+        }
         fprintf(stderr, "[HKMetal] compile source begin (%lu chars)\n", (unsigned long)src.length);
-        r = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, o, err ? &localErr : NULL) : nil;
-        hk_ms_report_library("newLibraryWithSource", r, r ? nil : localErr,
+        r = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, opts, &callErr) : nil;
+        if (!r && opts && opts.languageVersion != 0 && opts.languageVersion < MTLLanguageVersion3_1) {
+            MTLCompileOptions *opts31 = hk_ms_fixCompileOptions(opts, MTLLanguageVersion3_1);
+            NSError * __autoreleasing retryErr = nil;
+            id r31 = g_hk_oLibSource ? g_hk_oLibSource(self, c, src, opts31, &retryErr) : nil;
+            if (r31) {
+                fprintf(stderr, "[HKMetal] newLibraryWithSource retry msl=0x%lx OK (%lu chars)\n",
+                        (unsigned long)opts31.languageVersion, (unsigned long)src.length);
+                r = r31;
+                callErr = retryErr;
+            } else if (retryErr) {
+                callErr = retryErr;
+            }
+        }
+        savedErr = callErr;
+        hk_ms_report_library("newLibraryWithSource", r, r ? nil : savedErr,
                              [NSString stringWithFormat:@"(%lu chars)", (unsigned long)src.length]);
     }
     dispatch_semaphore_signal(sem);
-    if (err && localErr) *err = localErr;
+    if (err) *err = savedErr;
     return r;
+}
+static void hk_ms_libSourceAsync(id self, SEL c, NSString *src, MTLCompileOptions *o, MTLNewLibraryCompletionHandler handler) {
+    MTLCompileOptions *opts = hk_ms_fixCompileOptions(o, MTLLanguageVersion2_4);
+    if (g_hk_oLibSourceAsync) {
+        g_hk_oLibSourceAsync(self, c, src, opts, handler);
+    } else if (handler) {
+        handler(nil, nil);
+    }
 }
 static int hk_ms_guest_caller(void *ra) { return tl_image_containing(ra) != NULL; }
 
@@ -1352,6 +1395,10 @@ static id hk_ms_libDesc(id self, SEL c, id d, NSError **err) {
 
 static void hk_ms_check_pipe(MTLRenderPipelineDescriptor *d, const char *what) {
     if (!d) return;
+    MTLPixelFormat df = hk_ms_fixPixelFormat(d.depthAttachmentPixelFormat);
+    if (df != d.depthAttachmentPixelFormat) d.depthAttachmentPixelFormat = df;
+    MTLPixelFormat sf = hk_ms_fixPixelFormat(d.stencilAttachmentPixelFormat);
+    if (sf != d.stencilAttachmentPixelFormat) d.stencilAttachmentPixelFormat = sf;
     id vf = d.vertexFunction, ff = d.fragmentFunction;
     if (!vf || !ff)
         fprintf(stderr, "[HKMetal] %s with nil function: label=%s vertex=%s fragment=%s\n", what,
@@ -1603,6 +1650,10 @@ static void hk_install_mac_metal_compat(void) {
             if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newLibraryWithSource:options:error:")))) {
                 g_hk_oLibSource = (HKNewSourceFn)method_getImplementation(m);
                 method_setImplementation(m, (IMP)hk_ms_libSource);
+            }
+            if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newLibraryWithSource:options:completionHandler:")))) {
+                g_hk_oLibSourceAsync = (HKNewSourceAsyncFn)method_getImplementation(m);
+                method_setImplementation(m, (IMP)hk_ms_libSourceAsync);
             }
             if ((m = class_getInstanceMethod(D, NSSelectorFromString(@"newLibraryWithFile:error:")))) {
                 g_hk_oLibFile = (HKNewFileFn)method_getImplementation(m);
