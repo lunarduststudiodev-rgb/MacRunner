@@ -354,19 +354,35 @@ struct MacRunnerShellView: View {
         }
 
         if app.canOpenWindowed && activeGUIApp == nil && henge_tl_ran_program() == 0 {
-            if !JITBootstrap.ready {
-                autoLaunchBanner = "Waiting for JIT to launch \(app.name)…"
-                for _ in 0..<150 {
-                    if JITBootstrap.ready { break }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                }
-                autoLaunchBanner = nil
-            }
-            if JITBootstrap.ready {
+            if await waitForJIT(toLaunch: app, grace: 1.5), activeGUIApp == nil {
                 MacAppLaunchProfile.applySaved(for: app)
                 activeGUIApp = app
                 isGUIMinimized = false
             }
+        }
+    }
+
+    /// Turns JIT on first when it is off, with a banner while that takes. False when it did not come on.
+    private func waitForJIT(toLaunch app: MacApp, grace: TimeInterval = 0) async -> Bool {
+        if JITBootstrap.ready { return true }
+        guard autoLaunchBanner == nil else { return false }
+        autoLaunchBanner = "Turning on JIT to launch \(app.name)…"
+        defer { autoLaunchBanner = nil }
+        return await jit.ensureReady(grace: grace)
+    }
+
+    private func launchGUI(_ app: MacApp) {
+        if JITBootstrap.ready {
+            activeGUIApp = app
+            isGUIMinimized = false
+            return
+        }
+        Task { @MainActor in
+            guard await waitForJIT(toLaunch: app), activeGUIApp == nil else { return }
+            // Another app may have been looked at meanwhile, which applies its own settings.
+            MacAppLaunchProfile.applySaved(for: app)
+            activeGUIApp = app
+            isGUIMinimized = false
         }
     }
 
@@ -543,10 +559,7 @@ struct MacRunnerShellView: View {
                         app: app,
                         p: p,
                         activeGUIApp: activeGUIApp,
-                        onLaunchGUI: { launched in
-                            activeGUIApp = launched
-                            isGUIMinimized = false
-                        },
+                        onLaunchGUI: { launchGUI($0) },
                         onResumeGUI: {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 isGUIMinimized = false
@@ -606,10 +619,7 @@ struct MacRunnerShellView: View {
                     app: app,
                     p: p,
                     activeGUIApp: activeGUIApp,
-                    onLaunchGUI: { launched in
-                        activeGUIApp = launched
-                        isGUIMinimized = false
-                    },
+                    onLaunchGUI: { launchGUI($0) },
                     onResumeGUI: {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             isGUIMinimized = false
@@ -1358,6 +1368,18 @@ private struct M3AppInspectorView: View {
         resultText = nil
         output = ""
         let exe = app.executable, out = MacAppsStore.output(for: app)
+        Task { @MainActor in
+            guard await JITCoordinator.shared.ensureReady() else {
+                resultText = "JIT is not on, so this tool cannot run yet."
+                running = false
+                return
+            }
+            startCLI(exe: exe, out: out)
+        }
+    }
+
+    private func startCLI(exe: String, out: URL) {
+        applyCurrentProfile()
         Task.detached(priority: .userInitiated) {
             var err = [CChar](repeating: 0, count: 512)
             let rc = henge_tl_run(exe, out.path, &err, err.count)

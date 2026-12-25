@@ -215,10 +215,9 @@ final class JITCoordinator: ObservableObject {
         case .automatic:
             assertionFailure("Automatic must resolve to a concrete JIT method")
         case .stikDebug:
-            // requestAttach() calls open() on stikjit:// and cannot report failure
-            // synchronously: an unclaimed scheme fails open() silently. Wait for
-            // CS_DEBUGGED so a missing StikDebug still ends in a clear message.
-            if JITBootstrap.requestAttach() {
+            // requestAttach() calls open() on stikjit://, which reports a missing
+            // StikDebug only later: stikDebugDidNotOpen() then ends the wait.
+            if JITBootstrap.requestAttach(onOpenFailed: { [weak self] in self?.stikDebugDidNotOpen() }) {
                 awaitStikDebug()
             } else if JITBootstrap.requestTrollStoreAttach() {
                 awaitTrollStore()
@@ -271,23 +270,77 @@ final class JITCoordinator: ObservableObject {
         }
     }
 
-    /// After StikDebug is asked to attach: open() cannot say whether it found StikDebug,
-    /// so watch CS_DEBUGGED the same way awaitTrollStore does.
+    /// Whether launch-time setup is still turning JIT on by itself, or an attach is under way.
+    private var underWay: Bool { busy || awaitingVPN }
+
+    /// Turn JIT on for an app that is about to start, and wait for the outcome. False when it did not come on; the setup
+    /// walkthrough is then open and says why. `grace` leaves JIT at launch time to begin first, for an app opened by a
+    /// Home Screen shortcut, so that the two do not both start a helper.
+    func ensureReady(grace: TimeInterval = 0) async -> Bool {
+        if JITBootstrap.ready { return true }
+        if grace > 0 { try? await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000)) }
+        let alreadyUnderWay = underWay
+        await settle()
+        if !JITBootstrap.ready, !(alreadyUnderWay && error != nil) {
+            enable()
+            await settle()
+        }
+        if !JITBootstrap.ready { showSetup = true }
+        return JITBootstrap.ready
+    }
+
+    /// Wait for an attach under way to end one way or the other. Each kind of attach has its own time limit; LocalDevVPN
+    /// has none, so do not wait on it for longer than a minute.
+    private func settle() async {
+        let deadline = Date().addingTimeInterval(60)
+        while busy || (awaitingVPN && Date() < deadline) {
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return }
+        }
+        // attachGeneration's observer claims the region on the next pass of the main loop.
+        try? await Task.sleep(nanoseconds: 100_000_000)
+    }
+
+    private var stikDebugWait: Timer?
+
+    private func stikDebugDidNotOpen() {
+        guard let wait = stikDebugWait, wait.isValid else { return }
+        wait.invalidate()
+        stikDebugWait = nil
+        busy = false
+        status = nil
+        error = "Could not open StikDebug. Make sure it is installed, then try again."
+        showSetup = true
+    }
+
+    /// After StikDebug is asked to attach: watch for its debugger, as awaitTrollStore does. LiveContainer has already set
+    /// CS_DEBUGGED by then, with nothing behind it, so there only a debugger that is on right now counts.
     private func awaitStikDebug() {
         busy = true
         status = "Waiting for StikDebug to attach…"
         log("waiting for StikDebug's attach")
         JITBootstrap.resetDebuggedPrewarmAttempt()
-        _ = Self.waitForDebugger(timeout: 60) { [weak self] attached in
+        let debuggedBefore = JITBootstrap.debuggedFlag
+        let isAttached = {
+            JITBootstrap.prewarmed || JITBootstrap.isTraced || (!debuggedBefore && JITBootstrap.debuggedFlag)
+        }
+        stikDebugWait = Self.waitForDebugger(timeout: 60, isAttached: isAttached) { [weak self] attached in
             guard let self else { return }
+            stikDebugWait = nil
             busy = false
             if attached {
+                log("StikDebug attached")
                 JITBootstrap.resetDebuggedPrewarmAttempt()
                 _ = JITBootstrap.prewarm()
+                guard JITBootstrap.ready else {
+                    status = nil
+                    error = JITBootstrap.lastFailure ?? "StikDebug attached, but JIT did not turn on. Try again."
+                    log("StikDebug attached, but the JIT region was not made")
+                    showSetup = true
+                    return
+                }
                 status = "JIT is enabled."
                 error = nil
                 attachGeneration += 1
-                log("StikDebug attached")
             } else {
                 status = nil
                 error = "StikDebug did not attach within 1 minute. Make sure it is installed and has a pairing file imported, then try again."
@@ -480,10 +533,11 @@ final class JITCoordinator: ObservableObject {
 
     /// Polls CS_DEBUGGED until it is set or `timeout` passes.
     private static func waitForDebugger(timeout: TimeInterval = 90,
+                                        isAttached: @escaping () -> Bool = { JITBootstrap.debuggedFlag },
                                         completion: @escaping (Bool) -> Void) -> Timer {
         let deadline = Date().addingTimeInterval(timeout)
         let timer = Timer(timeInterval: 0.5, repeats: true) { timer in
-            if JITBootstrap.debuggedFlag {
+            if isAttached() {
                 timer.invalidate()
                 completion(true)
             } else if Date() >= deadline {

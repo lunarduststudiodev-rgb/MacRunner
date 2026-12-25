@@ -635,6 +635,16 @@ HENGE_EXPORT bool henge_ios_jit_failed_above_low_limit(void)
     return g_jit_above_low_limit;
 }
 
+/*
+ * A new debugger has been asked for, so a claim that went unanswered may be made once more. LiveContainer marks its guest
+ * as debugged without anything answering a brk: the claim made at launch fails there, and without this StikDebug's attach
+ * afterwards was never used. Not after a region that came back too high: that needs a new launch.
+ */
+HENGE_EXPORT void henge_ios_jit_allow_retry(void)
+{
+    if (!henge_prewarmed.rw_addr && !g_jit_above_low_limit) henge_prewarm_done = false;
+}
+
 HENGE_EXPORT bool henge_ios_jit_prewarm(size_t bytes)
 {
     if (henge_prewarm_done) {
@@ -1062,6 +1072,7 @@ HengeDualMapping henge_ios_jit_allocate(size_t bytes)
 }
 int henge_ios_take_high_room(void **base, size_t *bytes) { (void)base, (void)bytes; return 0; }
 void henge_ios_release_high_hold(void) {}
+void henge_ios_jit_allow_retry(void) {}
 bool henge_ios_jit_prewarm(size_t bytes) { (void)bytes; return false; }
 bool henge_ios_jit_failed_above_low_limit(void) { return false; }
 bool henge_ios_jit_prewarm_self(size_t bytes) { (void)bytes; return false; }

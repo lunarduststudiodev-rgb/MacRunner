@@ -224,6 +224,7 @@ enum JITBootstrap {
 
     static func resetDebuggedPrewarmAttempt() {
         debuggedPrewarmTried = false
+        henge_ios_jit_allow_retry()
     }
 
     /// Whether Henge has JIT now: a debugger marked it, or the region is already held. Before iOS 26 this tries, once, to make
@@ -433,8 +434,10 @@ enum JITBootstrap {
         return true
     }
 
+    ///
+    /// `onOpenFailed` is called when iOS could not open StikDebug, which is only known after this returns.
     @MainActor
-    static func requestAttach() -> Bool {
+    static func requestAttach(onOpenFailed: @escaping @MainActor () -> Void) -> Bool {
         HengeLog.log("jit", "requestAttach() -- handing off to StikDebug")
 
         guard let bundleID = hostBundleIdentifier else {
@@ -473,6 +476,7 @@ enum JITBootstrap {
         UIApplication.shared.open(launchURL, options: [:]) { success in
             if !success {
                 HengeLog.log("jit", "FAIL: open(stikjit://) did not succeed -- StikDebug is not installed")
+                Task { @MainActor in onOpenFailed() }
             }
         }
         return true

@@ -88,6 +88,9 @@ HengeDualMapping henge_ios_jit_allocate(size_t bytes);
  * will ask for (tb-size).
  */
 HENGE_EXPORT bool henge_ios_jit_prewarm(size_t bytes);
+
+/** Let a claim that failed because nothing answered it be made once more, for a debugger asked for since. */
+HENGE_EXPORT void henge_ios_jit_allow_retry(void);
 HENGE_EXPORT bool henge_ios_jit_failed_above_low_limit(void);
 /* The high address blocks held for a Mac app's large reservations (Chromium's allocators), handed out once into
    base[3]/bytes[3]: how many, 0 if none. */

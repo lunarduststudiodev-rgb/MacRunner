@@ -93,8 +93,14 @@ struct JITSetupFlow: View {
             jit.refreshPairingStatus()
             pairing.reset()
             // A failed enable from the Library lands on the step that can fix it.
-            if jit.error != nil, jit.hasPairing, jit.resolvedMethod == .builtIn {
-                path = [.enable]
+            if jit.error != nil {
+                switch jit.resolvedMethod {
+                case .builtIn: if jit.hasPairing { path = [.enable] }
+                case .stikDebug: path = [.stikDebug]
+                case .trollStore: path = [.trollStore]
+                case .jailbreak: path = [.jailbreak]
+                case .automatic: break
+                }
             }
             HengeLog.log("ui", "JIT walkthrough opened")
         }
@@ -384,17 +390,41 @@ struct JITSetupFlow: View {
                       done: JITBootstrap.isStikDebugInstalled)
                 point(2, L10n.format("Import this %@'s pairing file into StikDebug.", String(describing: device)))
                 point(3, L10n.format("Install and connect [LocalDevVPN](%@).", String(describing: LocalDevVPN.appStore.absoluteString)))
-                point(4, L10n.text("When booting a Mac, iDream will jump to StikDebug to attach and return automatically."))
+                point(4, L10n.text("Tap **Use StikDebug**. MacRunner opens StikDebug to turn JIT on; if it does not come back by itself, switch back to MacRunner."))
             }
             .padding(16).hengeCard()
+            handOffStatus(.stikDebug)
         } actions: {
-            Button(L10n.text("Use StikDebug")) {
-                jit.method = .stikDebug
-                HengeLog.log("ui", "JIT method set to StikDebug")
-                close()
-            }
-            .buttonStyle(PrimaryButtonStyle())
+            handOffButton(L10n.text("Use StikDebug"), method: .stikDebug)
         }
+    }
+
+    // MARK: Another app turns JIT on (StikDebug, TrollStore)
+
+    @ViewBuilder private func handOffStatus(_ method: JITMethod) -> some View {
+        if JITBootstrap.ready {
+            outcome(L10n.text("JIT is enabled. You can now start your apps."), ok: true)
+        } else if jit.busy {
+            HStack(spacing: 11) {
+                ProgressView().tint(Theme.accent)
+                Text(L10n.text(jit.status ?? L10n.text("Working…"))).font(.system(size: 14)).foregroundStyle(Theme.text)
+                Spacer(minLength: 0)
+            }
+            .padding(16).hengeCard(high: true)
+        } else if jit.resolvedMethod == method, let error = jit.error {
+            outcome(error, ok: false)
+        }
+    }
+
+    /// Chooses the method and turns JIT on with it straight away. The page stays open to show how that went.
+    private func handOffButton(_ title: String, method: JITMethod) -> some View {
+        Button(JITBootstrap.ready ? L10n.text("Done") : title) {
+            jit.method = method
+            HengeLog.log("ui", "JIT method set to \(method.title)")
+            if JITBootstrap.ready { close() } else { jit.enable() }
+        }
+        .buttonStyle(PrimaryButtonStyle(enabled: !jit.busy))
+        .disabled(jit.busy)
     }
 
     // MARK: TrollStore
@@ -406,7 +436,7 @@ struct JITSetupFlow: View {
                 point(1, L10n.text("Install the iDream IPA via TrollStore on a supported iOS / iPadOS version."),
                       done: JITBootstrap.isInstalledWithTrollStore)
                 point(2, L10n.text("Enable \"URL Scheme\" inside TrollStore Settings."))
-                point(3, L10n.text("When booting a Mac, iDream will briefly invoke TrollStore to attach JIT."))
+                point(3, L10n.text("Tap **Use TrollStore**. MacRunner opens TrollStore briefly to turn JIT on."))
             }
             .padding(16).hengeCard()
             if !JITBootstrap.isTrollStoreInstalled {
@@ -414,13 +444,9 @@ struct JITSetupFlow: View {
                     .font(.system(size: 13)).foregroundStyle(Theme.textDim)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            handOffStatus(.trollStore)
         } actions: {
-            Button(L10n.text("Use TrollStore")) {
-                jit.method = .trollStore
-                HengeLog.log("ui", "JIT method set to TrollStore")
-                close()
-            }
-            .buttonStyle(PrimaryButtonStyle())
+            handOffButton(L10n.text("Use TrollStore"), method: .trollStore)
         }
     }
 
