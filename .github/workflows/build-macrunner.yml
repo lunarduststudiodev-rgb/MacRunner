@@ -20,6 +20,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: MacRunner
+          fetch-depth: 0 # the release notes compare with the last release
 
       - name: Checkout Husk (StikJIT + rppairing)
         uses: actions/checkout@v4
@@ -112,6 +113,21 @@ jobs:
           }
           EOF
 
+      - name: Write release notes
+        working-directory: MacRunner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PREVIOUS="$(gh release view latest -R "${{ github.repository }}" --json targetCommitish --jq .targetCommitish || true)"
+          python3 ios/scripts/release_notes.py \
+            --version "0.0.${{ github.run_number }}" \
+            --sha "${{ github.sha }}" \
+            --repo "${{ github.repository }}" \
+            --previous "$PREVIOUS" \
+            --source "${{ github.workspace }}/source.json" \
+            --out "${{ github.workspace }}/release-notes.md"
+          cat "${{ github.workspace }}/release-notes.md" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload MacRunner IPA
         uses: actions/upload-artifact@v4
         with:
@@ -127,5 +143,5 @@ jobs:
           gh release create latest "${{ github.workspace }}/MacRunner.ipa" "${{ github.workspace }}/source.json" \
             -R "${{ github.repository }}" \
             --target "${{ github.sha }}" \
-            --title "MacRunner (Latest)" \
-            --notes "Direct MacRunner.ipa and SideStore source.json from commit \`${{ github.sha }}\` (build ${{ github.run_number }})."
+            --title "MacRunner 0.0.${{ github.run_number }} (Latest)" \
+            --notes-file "${{ github.workspace }}/release-notes.md"
